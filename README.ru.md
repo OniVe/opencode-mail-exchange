@@ -478,7 +478,7 @@ OniVe — [github.com/OniVe](https://github.com/OniVe)
 [opencode-url]: https://opencode.ai/v2/docs/
 [npm-shield]: https://img.shields.io/npm/v/opencode-mail-exchange?style=for-the-badge
 [npm-url]: https://www.npmjs.com/package/opencode-mail-exchange
-[ci-shield]: https://github.com/OniVe/opencode-mail-exchange/actions/workflows/ci.yml/badge.svg
+[ci-shield]: https://img.shields.io/github/actions/workflow/status/OniVe/opencode-mail-exchange/ci.yml?branch=main&style=for-the-badge&label=CI
 [ci-url]: https://github.com/OniVe/opencode-mail-exchange/actions/workflows/ci.yml
 [license-shield]: https://img.shields.io/github/license/OniVe/opencode-mail-exchange?style=for-the-badge
 [license-url]: https://github.com/OniVe/opencode-mail-exchange/blob/main/LICENSE
