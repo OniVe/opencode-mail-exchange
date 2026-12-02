@@ -130,6 +130,11 @@ const forwardSchema = {
       description: "Text inserted above the quoted original",
     },
     bodyPrefixType: { type: "string", enum: ["text", "html"], description: "Prefix format, default text" },
+    thread: {
+      type: "string",
+      enum: ["keep", "new"],
+      description: "keep (default) preserves the source conversation; new clears In-Reply-To/References before sending",
+    },
     saveCopy: { type: "boolean", description: "Save a copy in Sent Items (SendAndSaveCopy); default true" },
   },
   required: ["id", "to"],
@@ -612,7 +617,7 @@ export async function registerTools(
     add({
       name: "forward",
       description:
-        "Forward an email immediately, preserving the original body and attachments (server-side EWS forward). `bodyPrefix` is prepended above the quoted original. Requires the `mail.send` permission. A copy is kept in Sent Items by default (SendAndSaveCopy); set saveCopy: false to send without a copy.",
+        "Forward an email immediately, preserving the original body and attachments (server-side EWS forward). `bodyPrefix` is prepended above the quoted original. `thread` defaults to keep (preserve the source conversation); new saves a draft, clears In-Reply-To/References, verifies the server cleared them, then sends. Requires the `mail.send` permission. A copy is kept in Sent Items by default (SendAndSaveCopy); set saveCopy: false to send without a copy.",
       input: forwardSchema,
       options: { namespace: "mail", codemode, permission: "mail.send" },
       execute: async (input) => {

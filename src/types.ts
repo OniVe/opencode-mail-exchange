@@ -151,6 +151,8 @@ export interface ForwardMessage {
   bodyPrefix?: string
   /** Формат префикса, по умолчанию text. */
   bodyPrefixType?: "html" | "text"
+  /** "keep" (default) сохраняет цепочку исходного письма; "new" очищает In-Reply-To/References. */
+  thread?: "keep" | "new"
 }
 
 export interface CalendarEvent {

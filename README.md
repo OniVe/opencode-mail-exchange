@@ -86,7 +86,7 @@ Reads and sends mail, lists calendar events and contacts from an on-prem Exchang
 NTLM. Runs inside OpenCode V2 as a native TypeScript plugin: Bun executes `src/index.ts` directly, no build step.
 
 Verified on Exchange 2016 (build 15.1.2507.6), NTLMv2, internal CA. Bun 1.4.2, `@opencode/plugin` 2.0.26.
-Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 297 tests.
+Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 304 tests.
 
 ### Features
 
@@ -258,7 +258,7 @@ Top-level options are inherited by `accounts[]`; per-account values win, except 
 | `mail_sync` | incremental `SyncFolderItems`; `{synced, complete}` |
 | `mail_draft` | create a draft; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
 | `mail_send` | send; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
-| `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `{sent: true}` plus `warning` on self-send |
+| `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `thread: "keep"` (default) preserves the source conversation and `"new"` clears `In-Reply-To`/`References` before sending, `{sent: true}` plus `warning` on self-send |
 | `mail_calendar` | events in a range |
 | `mail_contacts` | contacts; `query` scans up to 500 contacts page by page |
 
@@ -381,8 +381,14 @@ copied through `ReferenceItemId`, with no download and no base64 re-encoding. Pa
 `mail_list`/`mail_get`) plus `to`/`cc`; `bodyPrefix` is inserted above the quoted original in `text` format by
 default (`bodyPrefixType: "html"` for HTML). The subject defaults to `Fwd: <original>` and is not duplicated when
 the source already starts with `Fwd:`/`FW:`. It requires `mail.send`; a copy is saved in Sent Items by default
-(`saveCopy: false` disables it). The forward payload does not set `In-Reply-To`/`References`; Exchange may add them
-to keep the source thread.
+(`saveCopy: false` disables it).
+
+`thread` controls the conversation. `keep` (default) sends the forward directly and lets Exchange preserve the
+source thread; the forward payload itself does not set `In-Reply-To`/`References`, but Exchange may add them.
+`new` saves a forward draft, clears `In-Reply-To`/`References`, verifies that the server cleared both, and only
+then sends. It fails closed: if either header is still present, the draft is deleted and nothing is sent; an error
+after the draft is saved triggers a best-effort hard delete. The `new` path costs extra EWS calls (`Save`, `Update`,
+a verification bind, then send) and temporarily creates a draft.
 
 If `to`/`cc` contains the connected account, the result carries a non-blocking `warning`
 (`{sent: true, warning: "..."}`); the message is still sent. If the id belongs to another mailbox, the error is

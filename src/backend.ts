@@ -9,6 +9,7 @@ import {
   BodyType,
   CalendarView,
   ChangeType,
+  ConflictResolutionMode,
   ContactSchema,
   DateTime,
   DeleteMode,
@@ -955,6 +956,9 @@ export class EwsBackend implements MailBackend {
   async forward(input: ForwardMessage & { saveCopy?: boolean }): Promise<{ sent: true; warning?: string }> {
     const id = checkItemId(input.id)
     if (input.to.length === 0) throw new Error("At least one recipient is required")
+    if (input.thread !== undefined && input.thread !== "keep" && input.thread !== "new") {
+      throw new Error('thread must be "keep" or "new"')
+    }
 
     let source: EmailMessage
     try {
@@ -984,19 +988,59 @@ export class EwsBackend implements MailBackend {
     for (const recipient of input.to) response.ToRecipients.Add(toEmailAddress(recipient))
     for (const recipient of input.cc ?? []) response.CcRecipients.Add(toEmailAddress(recipient))
 
-    if (input.saveCopy !== false) await response.SendAndSaveCopy()
-    else await response.Send()
-
     const self = this.config.selfAddress.toLowerCase()
     const selfRecipient = [...input.to, ...(input.cc ?? [])]
       .map(parseRecipient)
       .find((recipient) => recipient.address.toLowerCase() === self)
-    if (!selfRecipient) return { sent: true }
-    return {
-      sent: true,
-      warning:
-        `recipient ${selfRecipient.address} is the connected account (self-send); ` +
-        "if you meant to send from another mailbox, check the account",
+    const warning = selfRecipient
+      ? `recipient ${selfRecipient.address} is the connected account (self-send); ` +
+        "if you meant to send from another mailbox, check the account"
+      : undefined
+
+    if (input.thread === "new") {
+      let draftId = ""
+      try {
+        const draft = await response.Save()
+        draftId = draft.Id?.UniqueId ?? ""
+        if (!draftId) throw new Error("Exchange did not return an id for the forward draft")
+        // Exchange copies the source threading headers into the forward draft; clear them and
+        // verify the server-side values before sending, so "new" never silently keeps a thread.
+        draft.InReplyTo = null as unknown as string
+        draft.References = null as unknown as string
+        await draft.Update(ConflictResolutionMode.AutoResolve)
+        const check = await EmailMessage.Bind(
+          this.service,
+          new ItemId(draftId),
+          new PropertySet(BasePropertySet.IdOnly, [ItemSchema.InReplyTo, EmailMessageSchema.References]),
+        )
+        if (check.InReplyTo || check.References) {
+          throw new Error(
+            "Exchange did not clear In-Reply-To/References; new-thread forward is not supported on this server",
+          )
+        }
+        if (input.saveCopy !== false) await draft.SendAndSaveCopy()
+        else await draft.Send()
+      } catch (error) {
+        await this.discardDraft(draftId)
+        throw error
+      }
+    } else if (input.saveCopy !== false) {
+      await response.SendAndSaveCopy()
+    } else {
+      await response.Send()
+    }
+
+    return { sent: true, ...(warning ? { warning } : {}) }
+  }
+
+  /** Best-effort cleanup for a new-thread draft; never masks the original error. */
+  private async discardDraft(id: string): Promise<void> {
+    if (!id) return
+    try {
+      const draft = await EmailMessage.Bind(this.service, new ItemId(id), new PropertySet(BasePropertySet.IdOnly))
+      await draft.Delete(DeleteMode.HardDelete)
+    } catch {
+      // The draft may already be gone (for example, the send reached the server before the error).
     }
   }
 

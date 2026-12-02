@@ -393,6 +393,32 @@ describe("registerTools", () => {
       expect(tool?.input.properties?.references?.maxItems).toBe(100)
     }
   })
+
+  test("forward schema advertises thread keep/new", async () => {
+    type TestTool = {
+      name: string
+      input: { properties?: Record<string, { type?: string; enum?: unknown[] }> }
+    }
+    const registered: TestTool[] = []
+    const ctx = {
+      tool: {
+        transform: (callback: (editor: unknown) => void) => {
+          callback({
+            namespace: () => {},
+            add: (tool: TestTool) => registered.push(tool),
+            update: () => {},
+            remove: () => {},
+          })
+          return Promise.resolve({ dispose: async () => {} })
+        },
+      },
+    } as unknown as Plugin.Context
+
+    await registerTools(ctx, service)
+    const forward = registered.find((entry) => entry.name === "forward")
+    expect(forward?.input.properties?.thread?.type).toBe("string")
+    expect(forward?.input.properties?.thread?.enum).toEqual(["keep", "new"])
+  })
 })
 
 describe("tool error surfacing", () => {
@@ -490,10 +516,13 @@ describe("tool error surfacing", () => {
     expect(lastForward?.to).toEqual(["bot@example.com"])
     expect(lastForward?.bodyPrefix).toBe("See below")
     expect(lastForward?.saveCopy).toBe(true)
+    expect(lastForward?.thread).toBeUndefined()
     await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: false })
     expect(lastForward?.saveCopy).toBe(false)
     await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: true })
     expect(lastForward?.saveCopy).toBe(true)
+    await forward?.execute({ id: "abc=", to: ["bot@example.com"], thread: "new" })
+    expect(lastForward?.thread).toBe("new")
     expect((await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: "yes" }))?.content).toContain(
       "saveCopy must be a boolean",
     )

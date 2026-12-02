@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  ConflictResolutionMode,
+  DeleteMode,
   EmailMessage,
   EwsServiceXmlWriter,
   ItemId,
@@ -999,6 +1001,73 @@ describe("forward", () => {
     return { backend, service, captured: () => captured }
   }
 
+  const makeDraftForwarder = (
+    cfg: MailConfig,
+    options: { updateError?: Error; keepHeadersAfterUpdate?: boolean } = {},
+  ) => {
+    const backend = new EwsBackend(cfg, openStore(cfg))
+    const service = createEwsService(cfg)
+    const state = {
+      saves: 0,
+      updateMode: undefined as unknown,
+      updateHeaders: undefined as { inReplyTo: unknown; references: unknown } | undefined,
+      sentWith: undefined as "send" | "sendAndSaveCopy" | undefined,
+      sentHeaders: undefined as { inReplyTo: unknown; references: unknown } | undefined,
+      deletes: 0,
+      deleteMode: undefined as unknown,
+      bindIds: [] as string[],
+    }
+    const draft = {
+      Id: { UniqueId: "draft=" },
+      InReplyTo: "<orig@example.com>" as string | null,
+      References: "<orig@example.com>" as string | null,
+      Update: async (mode: unknown) => {
+        state.updateMode = mode
+        state.updateHeaders = { inReplyTo: draft.InReplyTo, references: draft.References }
+        if (options.updateError) throw options.updateError
+        if (options.keepHeadersAfterUpdate) {
+          draft.InReplyTo = "<orig@example.com>"
+          draft.References = "<orig@example.com>"
+        }
+      },
+      SendAndSaveCopy: async () => {
+        state.sentWith = "sendAndSaveCopy"
+        state.sentHeaders = { inReplyTo: draft.InReplyTo, references: draft.References }
+      },
+      Send: async () => {
+        state.sentWith = "send"
+        state.sentHeaders = { inReplyTo: draft.InReplyTo, references: draft.References }
+      },
+      Delete: async (mode: unknown) => {
+        state.deletes++
+        state.deleteMode = mode
+      },
+    }
+    const response = {
+      BodyPrefix: undefined as unknown,
+      Subject: "",
+      ToRecipients: { Add: () => {} },
+      CcRecipients: { Add: () => {} },
+      Save: async () => {
+        state.saves++
+        return draft
+      },
+      SendAndSaveCopy: async () => {
+        state.sentWith = "sendAndSaveCopy"
+      },
+      Send: async () => {
+        state.sentWith = "send"
+      },
+    }
+    const source = { Subject: "Hello", CreateForward: () => response }
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async (itemId: { UniqueId: string }) => {
+      state.bindIds.push(itemId.UniqueId)
+      return itemId.UniqueId === "abc=" ? source : draft
+    }
+    ;(backend as unknown as { service: unknown }).service = service
+    return { backend, state }
+  }
+
   test("sends a server-side forward with the prefix and recipients; the forward payload sets no reply headers", async () => {
     const cfg = config()
     const { backend, service, captured } = makeForwarder(cfg)
@@ -1044,6 +1113,95 @@ describe("forward", () => {
     await backend.forward({ id: "abc=", to: ["bot@example.com"], saveCopy: false })
     expect(captured()?.disposition).toBe(2)
     expect(captured()?.parentFolderId ?? null).toBeNull()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new saves a draft, clears and verifies headers, then sends", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    const result = await backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })
+    expect(result).toEqual({ sent: true })
+    expect(state.saves).toBe(1)
+    expect(state.updateMode).toBe(ConflictResolutionMode.AutoResolve)
+    expect(state.updateHeaders).toEqual({ inReplyTo: null, references: null })
+    expect(state.bindIds).toEqual(["abc=", "draft="])
+    expect(state.sentWith).toBe("sendAndSaveCopy")
+    expect(state.sentHeaders).toEqual({ inReplyTo: null, references: null })
+    expect(state.deletes).toBe(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new with saveCopy: false sends with Send()", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    await backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new", saveCopy: false })
+    expect(state.sentWith).toBe("send")
+    expect(state.sentHeaders).toEqual({ inReplyTo: null, references: null })
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new deletes the draft and rethrows when Update fails", async () => {
+    const cfg = config()
+    const failure = new Error("update failed")
+    const { backend, state } = makeDraftForwarder(cfg, { updateError: failure })
+
+    await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })).rejects.toThrow(
+      "update failed",
+    )
+    expect(state.deletes).toBe(1)
+    expect(state.deleteMode).toBe(DeleteMode.HardDelete)
+    expect(state.sentWith).toBeUndefined()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new fails closed when Exchange did not clear the headers", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg, { keepHeadersAfterUpdate: true })
+
+    await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })).rejects.toThrow(
+      /Exchange did not clear In-Reply-To\/References/,
+    )
+    expect(state.deletes).toBe(1)
+    expect(state.deleteMode).toBe(DeleteMode.HardDelete)
+    expect(state.sentWith).toBeUndefined()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: keep and the default do not save a draft", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    await backend.forward({ id: "abc=", to: ["alice@example.com"] })
+    expect(state.saves).toBe(0)
+    expect(state.sentWith).toBe("sendAndSaveCopy")
+    await backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "keep" })
+    expect(state.saves).toBe(0)
+    expect(state.sentWith).toBe("sendAndSaveCopy")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects an unknown thread mode before binding the source", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "bogus" as never })).rejects.toThrow(
+      /thread must be "keep" or "new"/,
+    )
+    expect(state.bindIds).toEqual([])
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })
