@@ -37,12 +37,25 @@ const WELL_KNOWN: Record<string, WellKnownFolderName> = {
   root: WellKnownFolderName.MsgFolderRoot,
 }
 
+/** Page/summary properties for `mail_list` and `mail_search` (`LoadPropertiesForItems`). */
 export const MESSAGE_PROPERTY_SET = new PropertySet(BasePropertySet.FirstClassProperties, [
   ItemSchema.Body,
   ItemSchema.Preview,
   EmailMessageSchema.From,
   EmailMessageSchema.ToRecipients,
   EmailMessageSchema.CcRecipients,
+])
+
+/** Live `mail_get` bind: page properties plus the threading headers needed for replies. */
+export const MESSAGE_DETAIL_PROPERTY_SET = new PropertySet(BasePropertySet.FirstClassProperties, [
+  ItemSchema.Body,
+  ItemSchema.Preview,
+  EmailMessageSchema.From,
+  EmailMessageSchema.ToRecipients,
+  EmailMessageSchema.CcRecipients,
+  EmailMessageSchema.InternetMessageId,
+  ItemSchema.InReplyTo,
+  EmailMessageSchema.References,
 ])
 
 /** SyncFolderItems rejects non-summary properties (Body, ToRecipients, ...): base set only. */

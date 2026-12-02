@@ -49,6 +49,7 @@ import {
   addressList,
   createEwsService,
   iso,
+  MESSAGE_DETAIL_PROPERTY_SET,
   MESSAGE_PROPERTY_SET,
   resolveFolderId,
   SYNC_PROPERTY_SET,
@@ -90,6 +91,17 @@ const DETAILS_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [
 ])
 
 const ATTACHMENT_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [ItemSchema.Attachments])
+
+/** Threading headers of the message being replied to (oldest-first chain is assembled in memory). */
+const REPLY_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [
+  EmailMessageSchema.InternetMessageId,
+  EmailMessageSchema.References,
+  ItemSchema.InReplyTo,
+])
+
+/** RFC 5322 caps a header line at 998 characters. */
+const MAX_MESSAGE_ID_LENGTH = 998
+const MAX_REFERENCES = 100
 
 const MAX_ATTACHMENTS = 10
 const MAX_ATTACHMENT_BYTES = 40 * 1024 * 1024
@@ -312,6 +324,106 @@ const checkAttachmentId = (id: unknown): string => {
   return value
 }
 
+/**
+ * A Message-ID lands in a SOAP text node and in a mail header: only a bounded, printable
+ * `<local@domain>` token is allowed. CR/LF and other controls are rejected outright so a
+ * crafted value cannot inject a header (the EWS writer does not escape these properties).
+ */
+export function normalizeMessageId(value: unknown): string {
+  if (typeof value !== "string") throw new Error(`invalid Message-ID: ${JSON.stringify(value)}`)
+  const raw = value.trim()
+  if (!raw) throw new Error("Message-ID is empty")
+  if (hasControlChars(raw)) {
+    throw new Error(`Message-ID contains forbidden control characters: ${JSON.stringify(value)}`)
+  }
+  const bracketed = raw.startsWith("<") || raw.endsWith(">")
+  if (bracketed) {
+    if (!raw.startsWith("<") || !raw.endsWith(">") || raw.length <= 2) {
+      throw new Error(`invalid Message-ID: ${JSON.stringify(value)} (unbalanced angle brackets)`)
+    }
+  }
+  const inner = bracketed ? raw.slice(1, -1) : raw
+  // `References` is whitespace-separated: a space inside one id would silently become two.
+  if (inner.includes("<") || inner.includes(">") || /\s/.test(inner)) {
+    throw new Error(`invalid Message-ID: ${JSON.stringify(value)}`)
+  }
+  const normalized = `<${inner}>`
+  if (normalized.length > MAX_MESSAGE_ID_LENGTH) {
+    throw new Error(`Message-ID is too long: ${normalized.length} > ${MAX_MESSAGE_ID_LENGTH}`)
+  }
+  return normalized
+}
+
+export interface NormalizeReferencesOptions {
+  /** Explicit input over the limit is an error; a chain read from EWS keeps its newest ids. */
+  overflow?: "error" | "tail"
+}
+
+/**
+ * Accepts a whitespace-separated chain or an array, normalizes every id and removes duplicates
+ * while keeping the oldest-first order. Control characters are rejected before splitting so a
+ * value cannot smuggle a newline into the `References` header.
+ */
+export function normalizeReferences(value: unknown, options: NormalizeReferencesOptions = {}): string[] {
+  if (value === undefined || value === null) return []
+  let parts: string[]
+  if (typeof value === "string") {
+    if (hasControlChars(value)) {
+      throw new Error(`References contain forbidden control characters: ${JSON.stringify(value)}`)
+    }
+    parts = value.split(/\s+/).filter(Boolean)
+  } else if (Array.isArray(value)) {
+    parts = value.map((entry) => {
+      if (typeof entry !== "string") throw new Error(`invalid Message-ID: ${JSON.stringify(entry)}`)
+      if (hasControlChars(entry)) {
+        throw new Error(`References contain forbidden control characters: ${JSON.stringify(entry)}`)
+      }
+      return entry.trim()
+    })
+  } else {
+    throw new Error("references must be a string or an array of strings")
+  }
+
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const part of parts) {
+    if (!part) continue
+    const id = normalizeMessageId(part)
+    if (seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  if (ids.length > MAX_REFERENCES) {
+    if (options.overflow === "tail") return ids.slice(-MAX_REFERENCES)
+    throw new Error(`too many references: ${ids.length} (max ${MAX_REFERENCES})`)
+  }
+  return ids
+}
+
+/** Best-effort read for `mail_get`: a partially loaded or malformed header must not fail the bind. */
+const messageIdOrUndefined = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || value.trim() === "") return undefined
+  try {
+    return normalizeMessageId(value)
+  } catch {
+    return undefined
+  }
+}
+
+const messageIdList = (value: unknown): string[] => {
+  if (typeof value !== "string" || value.trim() === "") return []
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const part of value.split(/\s+/).filter(Boolean)) {
+    const id = messageIdOrUndefined(part)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  // Keep the result usable as `mail_send.references`: the newest ancestors win.
+  return ids.length > MAX_REFERENCES ? ids.slice(-MAX_REFERENCES) : ids
+}
+
 interface EwsAttachmentInfo {
   Id?: string
   Name?: string
@@ -508,7 +620,7 @@ export class EwsBackend implements MailBackend {
     // A cached body is still a body obtained by this call; `bodyCached` reports the index row.
     if (cached?.fetched === true) return { ...cached, cc: cached.cc ?? [], fetched: true }
 
-    const message = await EmailMessage.Bind(this.service, new ItemId(id), MESSAGE_PROPERTY_SET)
+    const message = await EmailMessage.Bind(this.service, new ItemId(id), MESSAGE_DETAIL_PROPERTY_SET)
     const raw = message.Body?.Text ?? ""
     const { body, truncated } = truncateToBytes(raw, this.config.maxBodyBytes)
     const bodyType = bodyTypeOf(message.Body?.BodyType)
@@ -542,7 +654,17 @@ export class EwsBackend implements MailBackend {
     })
     if (metadataPersisted) this.markMetadataChecked([id])
 
-    return { ...summary, cc, body, bodyType, truncated, fetched: true, bodyCached }
+    const detail: MessageDetail = { ...summary, cc, body, bodyType, truncated, fetched: true, bodyCached }
+    // Live bind only: the index does not persist threading headers. A cached body (early
+    // return above) therefore may omit these fields.
+    const internetMessageId = messageIdOrUndefined(safe(() => message.InternetMessageId, ""))
+    const inReplyTo = messageIdOrUndefined(safe(() => message.InReplyTo, ""))
+    const references = messageIdList(safe(() => message.References, ""))
+    if (internetMessageId) detail.internetMessageId = internetMessageId
+    if (inReplyTo) detail.inReplyTo = inReplyTo
+    if (references.length > 0) detail.references = references
+
+    return detail
   }
 
   private async loadAttachmentCollection(id: string): Promise<Attachment[]> {
@@ -814,7 +936,7 @@ export class EwsBackend implements MailBackend {
   }
 
   async send(input: OutgoingMessage & { saveCopy?: boolean }): Promise<{ sent: true }> {
-    const message = this.buildMessage(input)
+    const message = this.buildMessage(await this.resolveThreading(input))
     // EWS does not return an item id for `Send`: only the acceptance of the request is known.
     if (input.saveCopy !== false) await message.SendAndSaveCopy()
     else await message.Send()
@@ -822,7 +944,7 @@ export class EwsBackend implements MailBackend {
   }
 
   async saveDraft(input: OutgoingMessage): Promise<{ id: string }> {
-    const message = this.buildMessage(input)
+    const message = this.buildMessage(await this.resolveThreading(input))
     await message.Save()
     return { id: message.Id?.UniqueId ?? "" }
   }
@@ -1172,11 +1294,66 @@ export class EwsBackend implements MailBackend {
     }
   }
 
+  /**
+   * Fills `inReplyTo`/`references` from an EWS item id or normalizes explicitly supplied ids.
+   * `replyToId` binds the source message once and also adds `Re:` to a non-reply subject.
+   */
+  private async resolveThreading(input: OutgoingMessage): Promise<OutgoingMessage> {
+    if (input.replyToId !== undefined && typeof input.replyToId !== "string") {
+      throw new Error("replyToId must be a string")
+    }
+    if (input.inReplyTo !== undefined && typeof input.inReplyTo !== "string") {
+      throw new Error("inReplyTo must be a string")
+    }
+
+    const replyToId = typeof input.replyToId === "string" ? input.replyToId.trim() : ""
+    // Validate both fields even when replyToId will fail the conflict check: a non-string
+    // entry must not be silently dropped.
+    const references = normalizeReferences(input.references)
+    const explicitInReplyTo =
+      input.inReplyTo !== undefined && input.inReplyTo.trim() !== "" ? normalizeMessageId(input.inReplyTo) : undefined
+
+    if (!replyToId) {
+      if (explicitInReplyTo && !references.includes(explicitInReplyTo)) {
+        if (references.length >= MAX_REFERENCES) {
+          throw new Error(`too many references: ${references.length + 1} (max ${MAX_REFERENCES})`)
+        }
+        references.push(explicitInReplyTo)
+      }
+      // References alone: the nearest ancestor is the parent we reply to.
+      const inReplyTo = explicitInReplyTo ?? references[references.length - 1]
+      return { ...input, inReplyTo, references: references.length > 0 ? references : undefined }
+    }
+
+    if (explicitInReplyTo !== undefined || references.length > 0) {
+      throw new Error("replyToId cannot be combined with inReplyTo/references")
+    }
+
+    const id = checkItemId(replyToId)
+    const source = await EmailMessage.Bind(this.service, new ItemId(id), REPLY_PROPERTY_SET)
+    const parent = messageIdOrUndefined(safe(() => source.InternetMessageId, ""))
+    if (!parent) throw new Error(`cannot reply to ${id}: the source message has no InternetMessageId`)
+
+    const chain = messageIdList(safe(() => source.References, ""))
+    const sourceInReplyTo = messageIdOrUndefined(safe(() => source.InReplyTo, ""))
+    if (sourceInReplyTo) chain.push(sourceInReplyTo)
+    chain.push(parent)
+    // An over-long thread keeps the newest ids; the parent (`parent`) is always last.
+    const replyReferences = normalizeReferences(chain, { overflow: "tail" })
+    const subject = /^\s*re:/i.test(input.subject) ? input.subject : `Re: ${input.subject}`
+    return { ...input, subject, inReplyTo: parent, references: replyReferences }
+  }
+
   private buildMessage(input: OutgoingMessage): EmailMessage {
     if (input.to.length === 0) throw new Error("At least one recipient is required")
     const message = new EmailMessage(this.service)
     message.Subject = escapeXml(input.subject)
     message.Body = new MessageBody(input.bodyType === "html" ? BodyType.HTML : BodyType.Text, escapeXml(input.body))
+    // The EWS writer inserts property values into SOAP verbatim (no XML escaping), so the
+    // angle brackets of a Message-ID have to be escaped here or the request becomes invalid XML.
+    if (input.inReplyTo) message.InReplyTo = escapeXml(input.inReplyTo)
+    const references = input.references ?? []
+    if (references.length > 0) message.References = escapeXml(references.join(" "))
     for (const recipient of input.to) message.ToRecipients.Add(toEmailAddress(recipient))
     for (const recipient of input.cc ?? []) message.CcRecipients.Add(toEmailAddress(recipient))
     const attachments = input.attachments ?? []

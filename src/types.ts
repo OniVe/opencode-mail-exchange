@@ -57,6 +57,15 @@ export interface MessageDetail extends MessageSummary {
   fetched?: boolean
   /** `true` when the body is stored in the local index (`bodies` row exists) after this call. */
   bodyCached: boolean
+  /**
+   * RFC 5322 `Message-ID` of this message. Filled from a live EWS bind; a body served from
+   * the local cache may omit it because the index does not store threading headers.
+   */
+  internetMessageId?: string
+  /** RFC 5322 `In-Reply-To` of this message, when the live bind returned one. */
+  inReplyTo?: string
+  /** RFC 5322 `References` chain (oldest first), when the live bind returned one. */
+  references?: string[]
 }
 
 export interface SyncResult {
@@ -123,6 +132,12 @@ export interface OutgoingMessage {
   body: string
   bodyType?: "html" | "text"
   attachments?: OutgoingAttachment[]
+  /** RFC 5322 Message-ID, на который отвечаем. */
+  inReplyTo?: string
+  /** Цепочка предков (Message-ID, старые первыми). */
+  references?: string[]
+  /** EWS id исходного письма: вывести inReplyTo/references и префикс Re: из него. */
+  replyToId?: string
 }
 
 export interface CalendarEvent {

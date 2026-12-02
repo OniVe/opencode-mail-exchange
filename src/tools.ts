@@ -85,6 +85,23 @@ const outgoingSchema = {
     body: { type: "string", maxLength: 1_000_000 },
     bodyType: { type: "string", enum: ["text", "html"], description: "Body format, default text" },
     attachments: { type: "array", items: attachmentSchema, maxItems: 10 },
+    inReplyTo: {
+      type: "string",
+      maxLength: 998,
+      description: "RFC 5322 Message-ID, на который отвечаем; используйте replyToId, если исходное письмо есть в ящике",
+    },
+    references: {
+      type: "array",
+      items: { type: "string", maxLength: 998 },
+      maxItems: 100,
+      description: "Message-ID предков, старые первыми",
+    },
+    replyToId: {
+      type: "string",
+      maxLength: 2048,
+      description:
+        "EWS id исходного письма из mail_list/mail_get: заполняет In-Reply-To/References и добавляет Re:, если нужно; не сочетать с inReplyTo/references",
+    },
   },
   required: ["to", "subject", "body"],
   additionalProperties: false,
@@ -512,7 +529,8 @@ export async function registerTools(
 
     add({
       name: "draft",
-      description: "Create a draft (does not send). Use this when the user has not explicitly confirmed sending.",
+      description:
+        "Create a draft (does not send). Pass replyToId (EWS id from mail_list/mail_get) to keep the thread and add Re:, or explicit inReplyTo/references (RFC 5322 Message-IDs). Use this when the user has not explicitly confirmed sending.",
       input: outgoingSchema,
       options: { namespace: "mail", codemode, permission: "mail.draft" },
       execute: async (input) => {
@@ -529,7 +547,7 @@ export async function registerTools(
     add({
       name: "send",
       description:
-        "Send an email immediately. Requires the `mail.send` permission to be allowed by the user's rules. A copy is kept in Sent Items by default (EWS SendAndSaveCopy); set saveCopy: false to send without a copy.",
+        "Send an email immediately. Requires the `mail.send` permission to be allowed by the user's rules. A copy is kept in Sent Items by default (EWS SendAndSaveCopy); set saveCopy: false to send without a copy. Pass replyToId (EWS id from mail_list/mail_get) to keep the thread and add Re:, or explicit inReplyTo/references (RFC 5322 Message-IDs).",
       input: {
         ...outgoingSchema,
         properties: {

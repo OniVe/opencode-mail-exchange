@@ -61,6 +61,7 @@ OpenCode V2 plugin for on-prem Exchange: mail, calendar and contacts over EWS + 
         <li><a href="#attachments">Attachments</a></li>
         <li><a href="#deleting">Deleting</a></li>
         <li><a href="#message-fields">Message fields</a></li>
+        <li><a href="#threading">Threading</a></li>
         <li><a href="#recipients">Recipients</a></li>
         <li><a href="#errors">Errors</a></li>
         <li><a href="#sync">Sync</a></li>
@@ -84,7 +85,7 @@ Reads and sends mail, lists calendar events and contacts from an on-prem Exchang
 NTLM. Runs inside OpenCode V2 as a native TypeScript plugin: Bun executes `src/index.ts` directly, no build step.
 
 Verified on Exchange 2016 (build 15.1.2507.6), NTLMv2, internal CA. Bun 1.4.2, `@opencode/plugin` 2.0.26.
-Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 276 tests.
+Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 290 tests.
 
 ### Features
 
@@ -254,8 +255,8 @@ Top-level options are inherited by `accounts[]`; per-account values win, except 
 | `mail_delete` | delete by ids; soft (move to Deleted Items; the old id becomes invalid) or `hard: true` (permanent) |
 | `mail_empty_deleted` | permanently delete top-level items in Deleted Items (subfolders remain); requires `confirm: true` |
 | `mail_sync` | incremental `SyncFolderItems`; `{synced, complete}` |
-| `mail_draft` | create a draft |
-| `mail_send` | send; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id) |
+| `mail_draft` | create a draft; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_send` | send; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
 | `mail_calendar` | events in a range |
 | `mail_contacts` | contacts; `query` scans up to 500 contacts page by page |
 
@@ -346,6 +347,30 @@ all-token prefix fallback (`202-10` matches `2026-10-23`).
 Runtime note: tool names, `codemode` visibility and permission enforcement are defined by `@opencode/plugin`
 (2.0.26). Live verification in a running OpenCode session is tracked as R5 in
 [docs/roadmap.md](docs/roadmap.md) and is not done yet.
+
+### Threading
+
+`mail_draft` and `mail_send` can keep a reply in the original conversation. The simplest path is `replyToId`:
+the EWS id of the source message from `mail_list`/`mail_get`. The plugin binds that message, copies its
+`InternetMessageId` into `In-Reply-To`, builds `References` from its `References` + `In-Reply-To` + its own
+`Message-ID` (oldest first, deduplicated), and prefixes the subject with `Re: ` unless it already starts with
+`re:` (any case).
+
+```json
+{ "to": ["alice@example.com"], "subject": "Status", "body": "See below.", "replyToId": "AAMkAD..." }
+```
+
+For a message that is not in the mailbox, pass the headers explicitly: `inReplyTo` is the parent `Message-ID`,
+`references` is the ancestor chain (oldest first). If `references` is given without `inReplyTo`, the last entry
+is treated as the direct parent and used for `In-Reply-To`. `replyToId` cannot be combined with
+`inReplyTo`/`references`: the call fails before EWS is contacted.
+
+Message-IDs are normalized: `parent@example.com` and `<parent@example.com>` are equivalent, duplicates in
+`references` are removed with the order preserved, and CR/LF or other control characters are rejected to
+prevent header injection. The chain is capped at 100 ids; explicit input over the limit is an error, while a
+longer chain read from EWS keeps its newest 100 ids. `mail_get` returns `internetMessageId`, `inReplyTo` and
+`references` (at most the newest 100 ids) from a live bind; a body served from the local cache may omit them
+because the index does not store threading headers.
 
 ### Recipients
 

@@ -61,6 +61,7 @@
         <li><a href="#вложения">Вложения</a></li>
         <li><a href="#удаление">Удаление</a></li>
         <li><a href="#поля-письма">Поля письма</a></li>
+        <li><a href="#цепочки-писем">Цепочки писем</a></li>
         <li><a href="#получатели">Получатели</a></li>
         <li><a href="#ошибки">Ошибки</a></li>
         <li><a href="#синхронизация">Синхронизация</a></li>
@@ -84,7 +85,7 @@
 Работает внутри OpenCode V2 как нативный TypeScript-плагин: Bun исполняет `src/index.ts` напрямую, сборка не нужна.
 
 Проверено на Exchange 2016 (build 15.1.2507.6), NTLMv2, внутренний CA. Bun 1.4.2, `@opencode/plugin` 2.0.26.
-Извлечение вложений — pure JS (без нативных модулей); CI на Linux, Windows и macOS. 276 тестов.
+Извлечение вложений — pure JS (без нативных модулей); CI на Linux, Windows и macOS. 290 тестов.
 
 ### Возможности
 
@@ -254,8 +255,8 @@ URL, логин и пароль не имеют значений по умолч
 | `mail_delete` | удалить по id; soft (в «Удаленные»; старый id становится недействительным) или `hard: true` (безвозвратно) |
 | `mail_empty_deleted` | безвозвратно удалить элементы верхнего уровня «Удаленных» (подпапки остаются); требует `confirm: true` |
 | `mail_sync` | инкрементальный `SyncFolderItems`; `{synced, complete}` |
-| `mail_draft` | создать черновик |
-| `mail_send` | отправить; копия по умолчанию сохраняется в «Отправленные» (`SendAndSaveCopy`), `saveCopy: false` отключает; `{sent: true}` (EWS не возвращает id) |
+| `mail_draft` | создать черновик; `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
+| `mail_send` | отправить; копия по умолчанию сохраняется в «Отправленные» (`SendAndSaveCopy`), `saveCopy: false` отключает; `{sent: true}` (EWS не возвращает id); `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
 | `mail_calendar` | события за период |
 | `mail_contacts` | контакты; `query` сканирует до 500 контактов страницами |
 
@@ -347,6 +348,30 @@ fallback по всем токенам (`202-10` находит `2026-10-23`).
 
 Runtime-оговорка: имена tools, видимость `codemode` и permission-гейт определяются `@opencode/plugin` 2.0.26.
 Живая проверка в сессии OpenCode — R5 в [docs/roadmap.md](docs/roadmap.md), пока не выполнена.
+
+### Цепочки писем
+
+`mail_draft` и `mail_send` умеют сохранять ответ в исходной переписке. Простейший путь — `replyToId`: EWS id
+исходного письма из `mail_list`/`mail_get`. Плагин делает bind этого письма, переносит его
+`InternetMessageId` в `In-Reply-To`, собирает `References` из его `References` + `In-Reply-To` + его
+собственного `Message-ID` (старые первыми, без дублей) и добавляет к теме `Re: `, если тема ещё не
+начинается с `re:` (в любом регистре).
+
+```json
+{ "to": ["alice@example.com"], "subject": "Status", "body": "See below.", "replyToId": "AAMkAD..." }
+```
+
+Если исходного письма нет в ящике, заголовки передаются явно: `inReplyTo` — `Message-ID` родителя,
+`references` — цепочка предков (старые первыми). Если задан только `references`, последний элемент
+считается прямым родителем и попадает в `In-Reply-To`. `replyToId` нельзя сочетать с
+`inReplyTo`/`references`: вызов завершится ошибкой до обращения к EWS.
+
+Message-ID нормализуются: `parent@example.com` и `<parent@example.com>` эквивалентны, дубли в `references`
+удаляются с сохранением порядка, а CR/LF и прочие control chars отвергаются — это защита от header
+injection. Цепочка ограничена 100 id; явный ввод сверх лимита — ошибка, а более длинная цепочка из EWS
+сохраняет последние 100 id. `mail_get` отдаёт `internetMessageId`, `inReplyTo` и `references` (не более 100
+последних id) при live bind; у тела из локального кэша этих полей может не быть, потому что индекс не хранит
+threading-заголовки.
 
 ### Получатели
 

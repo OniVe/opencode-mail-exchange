@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { ServiceResult, WellKnownFolderName } from "ews-javascript-api"
+import { type EmailMessage, EwsServiceXmlWriter, ServiceResult, WellKnownFolderName } from "ews-javascript-api"
 import { EwsBackend, escapeXml, parseRecipient } from "../src/backend"
 import type { MailConfig } from "../src/config"
 import { createEwsService, toSummary } from "../src/ews"
@@ -668,6 +668,371 @@ describe("contacts scan budget", () => {
       { offset: 400, count: 100 },
     ])
     expect(found).toHaveLength(5)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+})
+
+describe("threading headers", () => {
+  const makeSender = (cfg: MailConfig) => {
+    const backend = new EwsBackend(cfg, openStore(cfg))
+    // A real ExchangeService is needed to build the message; only the wire call is stubbed.
+    const service = createEwsService(cfg)
+    const sent: EmailMessage[] = []
+    ;(service as unknown as { CreateItem: unknown }).CreateItem = async (...args: unknown[]) => {
+      sent.push(args[0] as EmailMessage)
+      return args[0]
+    }
+    ;(backend as unknown as { service: unknown }).service = service
+    return { backend, sent, service }
+  }
+
+  test("send writes In-Reply-To and a deduplicated References chain", async () => {
+    const cfg = config()
+    const { backend, sent, service } = makeSender(cfg)
+
+    await backend.send({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "parent@example.com",
+      references: ["<root@example.com>"],
+    })
+    expect(sent).toHaveLength(1)
+    // The library writes property values verbatim, so buildMessage pre-escapes the brackets.
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<parent@example.com>"))
+    expect(sent[0]?.References).toBe(escapeXml("<root@example.com> <parent@example.com>"))
+
+    // Prove the SOAP text carries properly escaped (well-formed) Message-IDs.
+    const writer = new EwsServiceXmlWriter(service)
+    ;(sent[0] as unknown as { WriteToXml: (target: EwsServiceXmlWriter) => void }).WriteToXml(writer)
+    const xml = writer.GetXML(true)
+    expect(xml).toContain("<t:InReplyTo>&lt;parent@example.com&gt;</t:InReplyTo>")
+    expect(xml).toContain("<t:References>&lt;root@example.com&gt; &lt;parent@example.com&gt;</t:References>")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("saveDraft writes the same threading headers", async () => {
+    const cfg = config()
+    const { backend, sent } = makeSender(cfg)
+
+    await backend.saveDraft({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<parent@example.com>",
+      references: ["<root@example.com>"],
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<parent@example.com>"))
+    expect(sent[0]?.References).toBe(escapeXml("<root@example.com> <parent@example.com>"))
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("references without inReplyTo replies to the newest ancestor", async () => {
+    const cfg = config()
+    const { backend, sent } = makeSender(cfg)
+
+    await backend.send({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      references: ["<root@example.com>", "<parent@example.com>"],
+    })
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<parent@example.com>"))
+    expect(sent[0]?.References).toBe(escapeXml("<root@example.com> <parent@example.com>"))
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("does not duplicate an inReplyTo already present in references", async () => {
+    const cfg = config()
+    const { backend, sent } = makeSender(cfg)
+
+    await backend.send({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<parent@example.com>",
+      references: ["<root@example.com>", "<parent@example.com>", "root@example.com"],
+    })
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<parent@example.com>"))
+    expect(sent[0]?.References).toBe(escapeXml("<root@example.com> <parent@example.com>"))
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("replyToId binds the source, derives the chain and adds Re:", async () => {
+    const cfg = config()
+    const { backend, sent, service } = makeSender(cfg)
+    const binds: unknown[] = []
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async (...args: unknown[]) => {
+      binds.push(args[0])
+      return {
+        InternetMessageId: "<orig@example.com>",
+        References: "<root@example.com>",
+        InReplyTo: "<parent@example.com>",
+      }
+    }
+
+    await backend.send({ to: ["bot@example.com"], subject: "Hello", body: "b", replyToId: "abc=" })
+    expect(binds).toHaveLength(1)
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<orig@example.com>"))
+    expect(sent[0]?.References).toBe(escapeXml("<root@example.com> <parent@example.com> <orig@example.com>"))
+    expect(sent[0]?.Subject).toBe("Re: Hello")
+
+    // An existing Re: (any case) is not duplicated.
+    await backend.send({ to: ["bot@example.com"], subject: "RE: Hello", body: "b", replyToId: "abc=" })
+    expect(sent[1]?.Subject).toBe("RE: Hello")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("keeps the newest 100 ids of a long thread read from EWS", async () => {
+    const cfg = config()
+    const { backend, sent, service } = makeSender(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => ({
+      InternetMessageId: "<orig@example.com>",
+      References: Array.from({ length: 150 }, (_, index) => `<r${index}@example.com>`).join(" "),
+    })
+
+    await backend.send({ to: ["bot@example.com"], subject: "Hello", body: "b", replyToId: "abc=" })
+    const references = (sent[0]?.References ?? "").split(" ")
+    expect(references).toHaveLength(100)
+    expect(references[0]).toBe(escapeXml("<r51@example.com>"))
+    expect(references.at(-1)).toBe(escapeXml("<orig@example.com>"))
+    expect(sent[0]?.InReplyTo).toBe(escapeXml("<orig@example.com>"))
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects non-string threading fields instead of dropping them", async () => {
+    const cfg = config()
+    const { backend, service } = makeSender(cfg)
+    let binds = 0
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => {
+      binds++
+      return { InternetMessageId: "<orig@example.com>" }
+    }
+
+    await expect(
+      backend.send({ to: ["bot@example.com"], subject: "s", body: "b", replyToId: 123 as unknown as string }),
+    ).rejects.toThrow(/replyToId must be a string/)
+    await expect(
+      backend.send({ to: ["bot@example.com"], subject: "s", body: "b", inReplyTo: 123 as unknown as string }),
+    ).rejects.toThrow(/inReplyTo must be a string/)
+    // With replyToId present, a non-string references entry must still be validated (not ignored).
+    await expect(
+      backend.send({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        replyToId: "abc=",
+        references: [123 as unknown as string],
+      }),
+    ).rejects.toThrow(/invalid Message-ID/)
+    expect(binds).toBe(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects replyToId combined with explicit threading fields before binding", async () => {
+    const cfg = config()
+    const { backend, service } = makeSender(cfg)
+    let binds = 0
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => {
+      binds++
+      return { InternetMessageId: "<orig@example.com>" }
+    }
+
+    await expect(
+      backend.send({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        replyToId: "abc=",
+        inReplyTo: "<parent@example.com>",
+      }),
+    ).rejects.toThrow(/replyToId cannot be combined with inReplyTo\/references/)
+    await expect(
+      backend.send({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        replyToId: "abc=",
+        references: ["<root@example.com>"],
+      }),
+    ).rejects.toThrow(/replyToId cannot be combined with inReplyTo\/references/)
+    expect(binds).toBe(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects an invalid replyToId before binding", async () => {
+    const cfg = config()
+    const { backend, service } = makeSender(cfg)
+    let binds = 0
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => {
+      binds++
+      return { InternetMessageId: "<orig@example.com>" }
+    }
+
+    await expect(
+      backend.send({ to: ["bot@example.com"], subject: "s", body: "b", replyToId: "bad id" }),
+    ).rejects.toThrow(/invalid item id/)
+    expect(binds).toBe(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects header injection and malformed Message-IDs", async () => {
+    const cfg = config()
+    const { backend } = makeSender(cfg)
+
+    await expect(
+      backend.send({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        inReplyTo: "<parent@example.com>\r\nBcc: evil@example.com",
+      }),
+    ).rejects.toThrow(/control characters/)
+    await expect(
+      backend.send({ to: ["bot@example.com"], subject: "s", body: "b", inReplyTo: "not a message id" }),
+    ).rejects.toThrow(/invalid Message-ID/)
+    await expect(
+      backend.send({ to: ["bot@example.com"], subject: "s", body: "b", references: ["<a<b>>"] }),
+    ).rejects.toThrow(/invalid Message-ID/)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects more than 100 explicit references", async () => {
+    const cfg = config()
+    const { backend } = makeSender(cfg)
+    const references = Array.from({ length: 101 }, (_, index) => `<r${index}@example.com>`)
+
+    await expect(backend.send({ to: ["bot@example.com"], subject: "s", body: "b", references })).rejects.toThrow(
+      /too many references: 101/,
+    )
+    // 100 references plus a distinct inReplyTo would make 101 ids in the final chain.
+    await expect(
+      backend.send({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        references: references.slice(0, 100),
+        inReplyTo: "<parent@example.com>",
+      }),
+    ).rejects.toThrow(/too many references: 101/)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("replyToId fails clearly when the source has no InternetMessageId", async () => {
+    const cfg = config()
+    const { backend, service } = makeSender(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => ({
+      InternetMessageId: "",
+      References: "<root@example.com>",
+    })
+
+    await expect(backend.send({ to: ["bot@example.com"], subject: "s", body: "b", replyToId: "abc=" })).rejects.toThrow(
+      /has no InternetMessageId/,
+    )
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+})
+
+describe("getMessage threading headers", () => {
+  test("fills ids from a live bind and omits them on the cached second call", async () => {
+    const cfg = config()
+    const store = openStore(cfg)
+    if (!store) throw new Error("store expected")
+    store.upsertMessages("wk:inbox", [message("1")])
+
+    let binds = 0
+    const backend = new EwsBackend(cfg, store)
+    ;(backend as unknown as { service: unknown }).service = {
+      BindToItem: async () => {
+        binds++
+        return {
+          Id: { UniqueId: "1" },
+          Subject: "Thread",
+          From: { Address: "alice@example.com" },
+          ToRecipients: { GetEnumerator: () => [{ Address: "bot@example.com" }] },
+          CcRecipients: { GetEnumerator: () => [] },
+          DateTimeReceived: { ToISOString: () => "2026-10-23T09:41:32Z" },
+          IsRead: false,
+          HasAttachments: false,
+          Preview: "preview",
+          Body: { Text: "body", BodyType: 0 },
+          InternetMessageId: "<self@example.com>",
+          InReplyTo: "<parent@example.com>",
+          References: "<root@example.com> <parent@example.com>",
+        }
+      },
+    }
+
+    const detail = await backend.getMessage({ id: "1" })
+    expect(detail.internetMessageId).toBe("<self@example.com>")
+    expect(detail.inReplyTo).toBe("<parent@example.com>")
+    expect(detail.references).toEqual(["<root@example.com>", "<parent@example.com>"])
+
+    const cached = await backend.getMessage({ id: "1" })
+    expect(binds).toBe(1)
+    expect(cached.internetMessageId).toBeUndefined()
+    expect(cached.inReplyTo).toBeUndefined()
+    expect(cached.references).toBeUndefined()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("keeps the newest 100 references from a long live thread", async () => {
+    const cfg = config()
+    const store = openStore(cfg)
+    if (!store) throw new Error("store expected")
+    store.upsertMessages("wk:inbox", [message("2")])
+
+    const backend = new EwsBackend(cfg, store)
+    ;(backend as unknown as { service: unknown }).service = {
+      BindToItem: async () => ({
+        Id: { UniqueId: "2" },
+        Subject: "Long thread",
+        From: { Address: "alice@example.com" },
+        ToRecipients: { GetEnumerator: () => [{ Address: "bot@example.com" }] },
+        CcRecipients: { GetEnumerator: () => [] },
+        DateTimeReceived: { ToISOString: () => "2026-10-23T09:41:32Z" },
+        IsRead: false,
+        HasAttachments: false,
+        Preview: "preview",
+        Body: { Text: "body", BodyType: 0 },
+        References: Array.from({ length: 150 }, (_, index) => `<r${index}@example.com>`).join(" "),
+      }),
+    }
+
+    const detail = await backend.getMessage({ id: "2" })
+    expect(detail.references).toHaveLength(100)
+    // Ids are zero-based: the last 100 of r0..r149 start at r50.
+    expect(detail.references?.[0]).toBe("<r50@example.com>")
+    expect(detail.references?.at(-1)).toBe("<r149@example.com>")
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })

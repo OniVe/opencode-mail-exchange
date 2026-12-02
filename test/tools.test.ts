@@ -3,14 +3,14 @@ import type { Plugin } from "@opencode/plugin"
 import plugin from "../src/index"
 import type { MailService } from "../src/service"
 import { registerTools } from "../src/tools"
-import type { MailBackend } from "../src/types"
+import type { MailBackend, OutgoingMessage } from "../src/types"
 
 let lastDelete: { ids: string[]; hard?: boolean } | undefined
 let lastAttachmentRead:
   | { id: string; attachmentId?: string; index?: number; maxChars?: number; sheet?: string }
   | undefined
 let lastAttachmentSave: { id: string; attachmentId?: string; index?: number } | undefined
-let lastSend: { saveCopy?: boolean } | undefined
+let lastSend: (OutgoingMessage & { saveCopy?: boolean }) | undefined
 
 const backend: MailBackend = {
   listFolders: async () => [{ id: "1", name: "Inbox", unread: 2, total: 3 }],
@@ -349,8 +349,13 @@ describe("registerTools", () => {
     }
   })
 
-  test("registers inline attachment fields in the draft/send schema", async () => {
-    type TestTool = { name: string; input: { properties?: Record<string, { properties?: Record<string, unknown> }> } }
+  test("registers inline attachment and threading fields in the draft/send schema", async () => {
+    type TestTool = {
+      name: string
+      input: {
+        properties?: Record<string, { properties?: Record<string, unknown>; maxItems?: number; type?: string }>
+      }
+    }
     const registered: TestTool[] = []
     const ctx = {
       tool: {
@@ -367,12 +372,19 @@ describe("registerTools", () => {
     } as unknown as Plugin.Context
 
     await registerTools(ctx, service)
-    const draft = registered.find((tool) => tool.name === "draft")
-    const attachment = draft?.input.properties?.attachments as {
-      items?: { properties?: Record<string, unknown> }
+    for (const name of ["draft", "send"]) {
+      const tool = registered.find((entry) => entry.name === name)
+      const attachment = tool?.input.properties?.attachments as {
+        items?: { properties?: Record<string, unknown> }
+      }
+      expect(Object.keys(attachment.items?.properties ?? {})).toContain("contentId")
+      expect(Object.keys(attachment.items?.properties ?? {})).toContain("isInline")
+
+      expect(tool?.input.properties?.inReplyTo?.type).toBe("string")
+      expect(tool?.input.properties?.replyToId?.type).toBe("string")
+      expect(tool?.input.properties?.references?.type).toBe("array")
+      expect(tool?.input.properties?.references?.maxItems).toBe(100)
     }
-    expect(Object.keys(attachment.items?.properties ?? {})).toContain("contentId")
-    expect(Object.keys(attachment.items?.properties ?? {})).toContain("isInline")
   })
 })
 
@@ -446,6 +458,17 @@ describe("tool error surfacing", () => {
     expect(lastSend?.saveCopy).toBe(false)
     await send?.execute({ to: ["bot@example.com"], subject: "s", body: "b", saveCopy: true })
     expect(lastSend?.saveCopy).toBe(true)
+    await send?.execute({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<parent@example.com>",
+      references: ["<root@example.com>"],
+      replyToId: "abc=",
+    })
+    expect(lastSend?.inReplyTo).toBe("<parent@example.com>")
+    expect(lastSend?.references).toEqual(["<root@example.com>"])
+    expect(lastSend?.replyToId).toBe("abc=")
     expect(
       (await send?.execute({ to: ["bot@example.com"], subject: "s", body: "b", saveCopy: "yes" }))?.content,
     ).toContain("saveCopy must be a boolean")
