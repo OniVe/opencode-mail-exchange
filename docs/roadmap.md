@@ -1,6 +1,6 @@
 # Roadmap
 
-Текущее состояние: 290 тестов; цикл аудита 2026-10-26 (XHR-провайдер) — ready; опубликован 0.5.0; чтение вложений (включая legacy .doc/.xls и on-demand кэш) — в работе; ответы с сохранением цепочки (`In-Reply-To`/`References` + `replyToId` для `mail_send`/`mail_draft`) реализованы, `mail_get` отдаёт `internetMessageId`/`inReplyTo`/`references`. Ниже — запланированные фичи, не входящие в v0.1.
+Текущее состояние: 297 тестов; цикл аудита 2026-10-26 (XHR-провайдер) — ready; опубликован 0.5.0; чтение вложений (включая legacy .doc/.xls и on-demand кэш) — в работе; ответы с сохранением цепочки (`In-Reply-To`/`References` + `replyToId` для `mail_send`/`mail_draft`) реализованы, `mail_get` отдаёт `internetMessageId`/`inReplyTo`/`references`; `mail_forward` реализован — серверный EWS-forward сохраняет оригинальное тело и вложения, `bodyPrefix` встаёт выше цитаты, есть `saveCopy`, self-send warning и понятная ошибка для id из другого ящика. Ниже — запланированные фичи, не входящие в v0.1.
 
 ## R1. Шифрование локального индекса SQLite
 

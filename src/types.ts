@@ -140,6 +140,19 @@ export interface OutgoingMessage {
   replyToId?: string
 }
 
+export interface ForwardMessage {
+  /** EWS id исходного письма (из mail_list/mail_get). */
+  id: string
+  to: string[]
+  cc?: string[]
+  /** По умолчанию `Fwd: <исходная тема>`. */
+  subject?: string
+  /** Текст, который встанет выше цитируемого оригинала; передаётся как есть. */
+  bodyPrefix?: string
+  /** Формат префикса, по умолчанию text. */
+  bodyPrefixType?: "html" | "text"
+}
+
 export interface CalendarEvent {
   id: string
   subject: string
@@ -188,6 +201,8 @@ export interface MailBackend {
   emptyDeleted(): Promise<{ emptied: true }>
   /** EWS `Send` returns no item id: the result only confirms the server accepted the message. */
   send(input: OutgoingMessage & { saveCopy?: boolean }): Promise<{ sent: true }>
+  /** Серверный EWS forward: оригинальное тело и вложения сохраняются сервером. */
+  forward(input: ForwardMessage & { saveCopy?: boolean }): Promise<{ sent: true; warning?: string }>
   saveDraft(input: OutgoingMessage): Promise<{ id: string }>
   listCalendar(input: { from?: string; to?: string; limit: number }): Promise<CalendarEvent[]>
   listContacts(input: { query?: string; limit: number }): Promise<ContactDto[]>

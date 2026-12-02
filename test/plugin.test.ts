@@ -38,8 +38,9 @@ describe("plugin setup", () => {
     } as unknown as Plugin.Context
 
     const cleanup = await plugin.setup(ctx)
-    expect(tools).toHaveLength(14)
+    expect(tools).toHaveLength(15)
     expect(tools).toContain("send")
+    expect(tools).toContain("forward")
     expect(typeof cleanup).toBe("function")
     if (typeof cleanup === "function") await cleanup()
     // Cleanup must release the tool registration, not only the SQLite handles.

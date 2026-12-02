@@ -62,6 +62,7 @@ OpenCode V2 plugin for on-prem Exchange: mail, calendar and contacts over EWS + 
         <li><a href="#deleting">Deleting</a></li>
         <li><a href="#message-fields">Message fields</a></li>
         <li><a href="#threading">Threading</a></li>
+        <li><a href="#forwarding">Forwarding</a></li>
         <li><a href="#recipients">Recipients</a></li>
         <li><a href="#errors">Errors</a></li>
         <li><a href="#sync">Sync</a></li>
@@ -85,11 +86,11 @@ Reads and sends mail, lists calendar events and contacts from an on-prem Exchang
 NTLM. Runs inside OpenCode V2 as a native TypeScript plugin: Bun executes `src/index.ts` directly, no build step.
 
 Verified on Exchange 2016 (build 15.1.2507.6), NTLMv2, internal CA. Bun 1.4.2, `@opencode/plugin` 2.0.26.
-Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 290 tests.
+Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 297 tests.
 
 ### Features
 
-- 14 `mail_*` tools: accounts, folders, list, search, get, read-attachment, save-attachment, delete/empty-deleted, sync, draft, send, calendar, contacts.
+- 15 `mail_*` tools: accounts, folders, list, search, get, read-attachment, save-attachment, delete/empty-deleted, sync, draft, send, forward, calendar, contacts.
 - Multiple mailboxes in one process with per-account credentials and SQLite.
 - Storage modes `off` / `metadata` / `full`; local SQLite index in `metadata`/`full`, `off` = EWS-only.
 - EWS/NTLM with explicit XML escaping, recipient validation and attachment limits.
@@ -257,6 +258,7 @@ Top-level options are inherited by `accounts[]`; per-account values win, except 
 | `mail_sync` | incremental `SyncFolderItems`; `{synced, complete}` |
 | `mail_draft` | create a draft; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
 | `mail_send` | send; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `{sent: true}` plus `warning` on self-send |
 | `mail_calendar` | events in a range |
 | `mail_contacts` | contacts; `query` scans up to 500 contacts page by page |
 
@@ -372,6 +374,21 @@ longer chain read from EWS keeps its newest 100 ids. `mail_get` returns `interne
 `references` (at most the newest 100 ids) from a live bind; a body served from the local cache may omit them
 because the index does not store threading headers.
 
+### Forwarding
+
+`mail_forward` is a server-side EWS forward: the original body and all attachments stay on the server and are
+copied through `ReferenceItemId`, with no download and no base64 re-encoding. Pass the source `id` (from
+`mail_list`/`mail_get`) plus `to`/`cc`; `bodyPrefix` is inserted above the quoted original in `text` format by
+default (`bodyPrefixType: "html"` for HTML). The subject defaults to `Fwd: <original>` and is not duplicated when
+the source already starts with `Fwd:`/`FW:`. It requires `mail.send`; a copy is saved in Sent Items by default
+(`saveCopy: false` disables it). The forward payload does not set `In-Reply-To`/`References`; Exchange may add them
+to keep the source thread.
+
+If `to`/`cc` contains the connected account, the result carries a non-blocking `warning`
+(`{sent: true, warning: "..."}`); the message is still sent. If the id belongs to another mailbox, the error is
+`message <id> not found in account <address>` instead of a bare EWS ItemNotFound. The same account-aware error is
+used when `replyToId` cannot bind its source.
+
 ### Recipients
 
 `SyncFolderItems` does not return `To`/`Cc`. For a page with unknown recipients, or with missing
@@ -392,7 +409,7 @@ timeout, TLS and cancellation are mapped to actionable text.
 
 `mail_send` is not idempotent: a timeout or cancellation after `Send()`/`SendAndSaveCopy()` leaves delivery unknown;
 retrying may duplicate the message. A copy is saved in Sent Items by default and only when the send succeeds; pass
-`saveCopy: false` to send without it. Prefer
+`saveCopy: false` to send without it. `mail_forward` is not idempotent for the same reason. Prefer
 `mail_draft` + explicit confirmation.
 
 ### Sync
@@ -430,7 +447,7 @@ encryption is required. Encryption is planned in [docs/roadmap.md](docs/roadmap.
 ### Not Implemented
 
 - OCR for scanned PDFs.
-- `mail_move`, flags, reply/forward.
+- `mail_move`, flags, reply.
 - Graph backend for Exchange Online.
 - EPA `Require` on FE EWS: NTLM without channel binding will fail.
 

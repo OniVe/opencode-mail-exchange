@@ -2,7 +2,16 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { type EmailMessage, EwsServiceXmlWriter, ServiceResult, WellKnownFolderName } from "ews-javascript-api"
+import {
+  EmailMessage,
+  EwsServiceXmlWriter,
+  ItemId,
+  ItemSchema,
+  ServiceError,
+  ServiceResponseException,
+  ServiceResult,
+  WellKnownFolderName,
+} from "ews-javascript-api"
 import { EwsBackend, escapeXml, parseRecipient } from "../src/backend"
 import type { MailConfig } from "../src/config"
 import { createEwsService, toSummary } from "../src/ews"
@@ -953,6 +962,139 @@ describe("threading headers", () => {
 
     await expect(backend.send({ to: ["bot@example.com"], subject: "s", body: "b", replyToId: "abc=" })).rejects.toThrow(
       /has no InternetMessageId/,
+    )
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+})
+
+describe("forward", () => {
+  const boundSource = (service: ReturnType<typeof createEwsService>, id = "abc=", subject = "Hello") => {
+    const source = new EmailMessage(service)
+    const bag = (
+      source as unknown as { PropertyBag: { loading: boolean; _setItem: (schema: unknown, value: unknown) => void } }
+    ).PropertyBag
+    // `Id` is a readonly schema property: a real loaded Id is set through the property bag.
+    bag.loading = true
+    bag._setItem(ItemSchema.Id, new ItemId(id))
+    bag.loading = false
+    source.Subject = subject
+    return source
+  }
+
+  const makeForwarder = (cfg: MailConfig) => {
+    const backend = new EwsBackend(cfg, openStore(cfg))
+    const service = createEwsService(cfg)
+    let captured: { responseObject: EmailMessage; parentFolderId: unknown; disposition: unknown } | undefined
+    ;(service as unknown as { InternalCreateResponseObject: unknown }).InternalCreateResponseObject = async (
+      responseObject: unknown,
+      parentFolderId: unknown,
+      disposition: unknown,
+    ) => {
+      captured = { responseObject: responseObject as EmailMessage, parentFolderId, disposition }
+      return []
+    }
+    ;(backend as unknown as { service: unknown }).service = service
+    return { backend, service, captured: () => captured }
+  }
+
+  test("sends a server-side forward with the prefix and recipients; the forward payload sets no reply headers", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    const result = await backend.forward({
+      id: "abc=",
+      to: ["alice@example.com"],
+      cc: ["cc@example.com"],
+      bodyPrefix: "See below",
+      saveCopy: true,
+    })
+    expect(result).toEqual({ sent: true })
+
+    const sent = captured()
+    if (!sent) throw new Error("forward did not reach EWS")
+    expect(sent.disposition).toBe(1)
+    expect(sent.parentFolderId ?? null).toBeNull()
+    const writer = new EwsServiceXmlWriter(service)
+    ;(sent.responseObject as unknown as { WriteToXml: (target: EwsServiceXmlWriter) => void }).WriteToXml(writer)
+    const xml = writer.GetXML(true)
+    expect(xml).toContain('<t:ReferenceItemId Id="abc="></t:ReferenceItemId>')
+    expect(xml).toContain('<t:NewBodyContent BodyType="Text">See below</t:NewBodyContent>')
+    expect(xml).toContain("<t:Subject>Fwd: Hello</t:Subject>")
+    expect(xml).toContain("<t:ToRecipients>")
+    expect(xml).toContain("alice@example.com")
+    expect(xml).toContain("<t:CcRecipients>")
+    expect(xml).toContain("cc@example.com")
+    // Exchange may add In-Reply-To/References to the delivered message to keep the source thread,
+    // but the client-built ForwardItem payload must not carry them.
+    expect(xml).not.toContain("InReplyTo")
+    expect(xml).not.toContain("References")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("saveCopy: false sends without a saved copy", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    await backend.forward({ id: "abc=", to: ["bot@example.com"], saveCopy: false })
+    expect(captured()?.disposition).toBe(2)
+    expect(captured()?.parentFolderId ?? null).toBeNull()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("maps ItemNotFound to an account-aware error", async () => {
+    const cfg = config()
+    const { backend, service } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => {
+      throw new ServiceResponseException({
+        ErrorCode: ServiceError.ErrorItemNotFound,
+        ErrorMessage: "not found",
+        ErrorDetails: new Map(),
+      } as never)
+    }
+
+    await expect(backend.forward({ id: "abc=", to: ["bot@example.com"] })).rejects.toThrow(
+      /not found in account bot@example\.com/,
+    )
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("warns on a self-send but still forwards", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    const result = await backend.forward({ id: "abc=", to: ["bot@example.com"] })
+    expect(result.sent).toBe(true)
+    expect(result.warning).toMatch(/self-send/)
+    expect(captured()?.responseObject).toBeDefined()
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("replyToId maps ItemNotFound to the same account-aware error", async () => {
+    const cfg = config()
+    const { backend, service } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => {
+      throw new ServiceResponseException({
+        ErrorCode: ServiceError.ErrorItemNotFound,
+        ErrorMessage: "not found",
+        ErrorDetails: new Map(),
+      } as never)
+    }
+
+    await expect(backend.send({ to: ["bot@example.com"], subject: "s", body: "b", replyToId: "abc=" })).rejects.toThrow(
+      /not found in account bot@example\.com/,
     )
 
     backend.close()

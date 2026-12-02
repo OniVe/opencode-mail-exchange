@@ -27,6 +27,7 @@ import {
   PropertySet,
   SearchFilter,
   SendCancellationsMode,
+  ServiceError,
   ServiceResponseException,
   ServiceResult,
   SortDirection,
@@ -65,6 +66,7 @@ import type {
   ContactDto,
   DeleteResult,
   FolderDto,
+  ForwardMessage,
   MailBackend,
   MessageDetail,
   MessageSummary,
@@ -98,6 +100,9 @@ const REPLY_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [
   EmailMessageSchema.References,
   ItemSchema.InReplyTo,
 ])
+
+/** A forward only needs the source subject: body and attachments stay on the server. */
+const FORWARD_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [ItemSchema.Subject])
 
 /** RFC 5322 caps a header line at 998 characters. */
 const MAX_MESSAGE_ID_LENGTH = 998
@@ -484,6 +489,10 @@ const resultLabel = (result: ServiceResult): string =>
 /** A server-side rejection is definite; transport/parse errors may leave the outcome unknown. */
 const isExplicitServiceError = (error: unknown): boolean =>
   error instanceof ServiceResponseException || error instanceof BatchServiceResponseException
+
+/** An id from another mailbox looks like "not found" in the current account. */
+const isItemNotFound = (error: unknown): boolean =>
+  error instanceof ServiceResponseException && error.ErrorCode === ServiceError.ErrorItemNotFound
 
 /**
  * ErrorInvalidSyncStateData (237) or a message that explicitly ties a *synchronization
@@ -943,6 +952,54 @@ export class EwsBackend implements MailBackend {
     return { sent: true }
   }
 
+  async forward(input: ForwardMessage & { saveCopy?: boolean }): Promise<{ sent: true; warning?: string }> {
+    const id = checkItemId(input.id)
+    if (input.to.length === 0) throw new Error("At least one recipient is required")
+
+    let source: EmailMessage
+    try {
+      source = await EmailMessage.Bind(this.service, new ItemId(id), FORWARD_PROPERTY_SET)
+    } catch (error) {
+      if (isItemNotFound(error)) throw this.itemNotFound(id)
+      throw error
+    }
+
+    const response = source.CreateForward()
+    if (typeof input.bodyPrefix === "string" && input.bodyPrefix !== "") {
+      response.BodyPrefix = new MessageBody(
+        input.bodyPrefixType === "html" ? BodyType.HTML : BodyType.Text,
+        escapeXml(input.bodyPrefix),
+      )
+    }
+
+    const original = source.Subject ?? ""
+    const subject = input.subject?.trim()
+      ? input.subject
+      : /^\s*fwd?:/i.test(original)
+        ? original
+        : original
+          ? `Fwd: ${original}`
+          : "Fwd:"
+    response.Subject = escapeXml(subject)
+    for (const recipient of input.to) response.ToRecipients.Add(toEmailAddress(recipient))
+    for (const recipient of input.cc ?? []) response.CcRecipients.Add(toEmailAddress(recipient))
+
+    if (input.saveCopy !== false) await response.SendAndSaveCopy()
+    else await response.Send()
+
+    const self = this.config.selfAddress.toLowerCase()
+    const selfRecipient = [...input.to, ...(input.cc ?? [])]
+      .map(parseRecipient)
+      .find((recipient) => recipient.address.toLowerCase() === self)
+    if (!selfRecipient) return { sent: true }
+    return {
+      sent: true,
+      warning:
+        `recipient ${selfRecipient.address} is the connected account (self-send); ` +
+        "if you meant to send from another mailbox, check the account",
+    }
+  }
+
   async saveDraft(input: OutgoingMessage): Promise<{ id: string }> {
     const message = this.buildMessage(await this.resolveThreading(input))
     await message.Save()
@@ -1294,6 +1351,14 @@ export class EwsBackend implements MailBackend {
     }
   }
 
+  /** The raw EWS ItemNotFound does not say which mailbox was searched, so spell it out. */
+  private itemNotFound(id: string): Error {
+    return new Error(
+      `message ${id} not found in account ${this.config.selfAddress}; ` +
+        "check the account/folder (the id must belong to this mailbox)",
+    )
+  }
+
   /**
    * Fills `inReplyTo`/`references` from an EWS item id or normalizes explicitly supplied ids.
    * `replyToId` binds the source message once and also adds `Re:` to a non-reply subject.
@@ -1330,7 +1395,13 @@ export class EwsBackend implements MailBackend {
     }
 
     const id = checkItemId(replyToId)
-    const source = await EmailMessage.Bind(this.service, new ItemId(id), REPLY_PROPERTY_SET)
+    let source: EmailMessage
+    try {
+      source = await EmailMessage.Bind(this.service, new ItemId(id), REPLY_PROPERTY_SET)
+    } catch (error) {
+      if (isItemNotFound(error)) throw this.itemNotFound(id)
+      throw error
+    }
     const parent = messageIdOrUndefined(safe(() => source.InternetMessageId, ""))
     if (!parent) throw new Error(`cannot reply to ${id}: the source message has no InternetMessageId`)
 
