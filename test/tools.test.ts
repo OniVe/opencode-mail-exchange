@@ -11,6 +11,7 @@ let lastAttachmentRead:
   | undefined
 let lastAttachmentSave: { id: string; attachmentId?: string; index?: number } | undefined
 let lastSend: (OutgoingMessage & { saveCopy?: boolean }) | undefined
+let lastDraft: OutgoingMessage | undefined
 let lastForward: (ForwardMessage & { saveCopy?: boolean }) | undefined
 
 const backend: MailBackend = {
@@ -88,7 +89,10 @@ const backend: MailBackend = {
     lastForward = input
     return { sent: true }
   },
-  saveDraft: async () => ({ id: "draft" }),
+  saveDraft: async (input) => {
+    lastDraft = input
+    return { id: "draft" }
+  },
   deleteMessages: async (input) => {
     lastDelete = { ids: input.ids, hard: input.hard }
     return { deleted: input.ids.length, mode: input.hard ? "hard" : "soft" }
@@ -360,7 +364,10 @@ describe("registerTools", () => {
     type TestTool = {
       name: string
       input: {
-        properties?: Record<string, { properties?: Record<string, unknown>; maxItems?: number; type?: string }>
+        properties?: Record<
+          string,
+          { properties?: Record<string, unknown>; items?: { type?: string }; maxItems?: number; type?: string }
+        >
       }
     }
     const registered: TestTool[] = []
@@ -391,6 +398,11 @@ describe("registerTools", () => {
       expect(tool?.input.properties?.replyToId?.type).toBe("string")
       expect(tool?.input.properties?.references?.type).toBe("array")
       expect(tool?.input.properties?.references?.maxItems).toBe(100)
+
+      const attachmentPaths = tool?.input.properties?.attachmentPaths
+      expect(attachmentPaths?.type).toBe("array")
+      expect(attachmentPaths?.items?.type).toBe("string")
+      expect(attachmentPaths?.maxItems).toBe(10)
     }
   })
 
@@ -507,6 +519,28 @@ describe("tool error surfacing", () => {
     expect(
       (await send?.execute({ to: ["bot@example.com"], subject: "s", body: "b", saveCopy: "yes" }))?.content,
     ).toContain("saveCopy must be a boolean")
+  })
+
+  test("mail_send and mail_draft pass attachmentPaths to the backend", async () => {
+    const tools = await capture(new Error("unused"), service)
+    const send = tools.find((tool) => tool.name === "send")
+    const draft = tools.find((tool) => tool.name === "draft")
+
+    await send?.execute({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      attachmentPaths: ["C:/data/one.html", "C:/data/two.pdf"],
+    })
+    expect(lastSend?.attachmentPaths).toEqual(["C:/data/one.html", "C:/data/two.pdf"])
+
+    await draft?.execute({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      attachmentPaths: ["C:/data/three.html"],
+    })
+    expect(lastDraft?.attachmentPaths).toEqual(["C:/data/three.html"])
   })
 
   test("mail_forward returns {sent: true} and passes saveCopy", async () => {

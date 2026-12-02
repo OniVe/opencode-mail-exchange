@@ -224,6 +224,7 @@ URL, username and password have no defaults. Examples use `example.com`.
 | `selfAddress` | `MAIL_SELF` | username part (local part, not an address) | mailbox address |
 | `storage` | `MAIL_STORAGE` | `metadata` | `off` / `metadata` / `full`; an unknown value raises `ConfigError` |
 | `dataDir` | `MAIL_DATA_DIR` | `%LOCALAPPDATA%\opencode\mail-exchange\<hash>` / `~/.local/share/...` | root; with `accounts`, `<dataDir>/<id>` unless the account sets `dataDir`; `<hash>` = `sha256(lowercase username)[:16]` |
+| `attachmentRoots` | `MAIL_ATTACHMENT_ROOTS` | `[dataDir, process.cwd()]` | allowlist of local directories for `attachmentPaths` in `mail_send`/`mail_draft`; array in the option, `;`-separated in env; relative paths resolve against `cwd`; symlinks are resolved before the check |
 | `maxMessages` | `MAIL_MAX_MESSAGES` | 2000 (max 20000) | local index size; fractions truncated, minimum 1 |
 | `retentionDays` | `MAIL_RETENTION_DAYS` | 365 (max 3650) | record TTL |
 | `maxBodyBytes` | `MAIL_MAX_BODY_BYTES` | 100000 (max 1,000,000) | body truncation, UTF-8 bytes |
@@ -256,8 +257,8 @@ Top-level options are inherited by `accounts[]`; per-account values win, except 
 | `mail_delete` | delete by ids; soft (move to Deleted Items; the old id becomes invalid) or `hard: true` (permanent) |
 | `mail_empty_deleted` | permanently delete top-level items in Deleted Items (subfolders remain); requires `confirm: true` |
 | `mail_sync` | incremental `SyncFolderItems`; `{synced, complete}` |
-| `mail_draft` | create a draft; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
-| `mail_send` | send; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_draft` | create a draft; `attachmentPaths` attaches local files; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_send` | send; `attachmentPaths` attaches local files; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
 | `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `thread: "keep"` (default) preserves the source conversation and `"new"` clears `In-Reply-To`/`References` before sending, `{sent: true}` plus `warning` on self-send |
 | `mail_calendar` | events in a range |
 | `mail_contacts` | contacts; `query` scans up to 500 contacts page by page |
@@ -292,6 +293,19 @@ Malformed XML (an undeclared namespace prefix or an undefined entity) is rejecte
 being partially parsed.
 
 `mail_save_attachment` writes the original file under `<dataDir>/attachments/<hash>/<name>` (only there; the name is sanitized, the extension preserved) and returns its absolute path, written name, size and sha256, so an agent can parse large files with its own code. Same 20 MiB limit as reading.
+
+`mail_send` and `mail_draft` can attach a local file by path with `attachmentPaths` (array of strings), without base64-encoding it in the tool call. This covers files outside the mailbox, for example an `.html` saved from Apple Mail, or a file downloaded by `mail_save_attachment`:
+
+```json
+{
+  "to": ["alice@example.com"],
+  "subject": "Architecture",
+  "body": "See attached.",
+  "attachmentPaths": ["C:/Users/me/Documents/Lesresurs_Architecture.html"]
+}
+```
+
+The path must resolve (`realpath`, so symlinks/junctions are followed first) to a regular file inside one of `attachmentRoots`. If it is outside every root, the call fails before EWS with `attachment path is outside allowed roots: ...`; a directory, a missing path and a file over 40 MiB are rejected as `attachment is not a file`, `attachment not found` and `attachment is too large`. The default allowlist is `[dataDir, process.cwd()]`; a folder outside both must be added explicitly, for example `"attachmentRoots": ["C:/Users/me/Documents"]` or `MAIL_ATTACHMENT_ROOTS=C:\Users\me\Documents;D:\mail`. `attachmentPaths` and base64 `attachments` can be combined, but the total is still 10 attachments per message. The attachment name sent to EWS is the file's base name (control characters removed, at most 120 characters).
 
 With `storage: full` the extracted text is cached on demand in `attachment_text` + `attachment_fts` (no
 background download) for messages already present in the local index (run `mail_sync` first). Repeated reads by
@@ -452,9 +466,10 @@ encryption is required. Encryption is planned in [docs/roadmap.md](docs/roadmap.
 - HTML body: subject, body, recipient names and attachment names are XML-escaped; without this, HTML is stored
   empty without an error.
 - Inline images: `contentId` + `isInline`; HTML references `cid:<contentId>`.
-- Attachments: 40 MiB (41.9 MB) per attachment and 10 per message, checked before EWS. These checks are
-  per-attachment/count, not a total request cap: a 413 can still occur when the combined request exceeds the
-  IIS/EWS limit. Memory ~3.5–4.2× the file size.
+- Attachments: 40 MiB (41.9 MB) per attachment and 10 per message, checked before EWS; `attachmentPaths`
+  files count toward the same limits and are read only under `attachmentRoots` (symlinks resolved first).
+  These checks are per-attachment/count, not a total request cap: a 413 can still occur when the combined
+  request exceeds the IIS/EWS limit. Memory ~3.5–4.2× the file size.
 - Attachment text reading: 20 MiB per file, first 200 PDF pages, 32 MiB/64 MiB ZIP caps, 50 sheets / 5,000
   rows / 500,000 cells / 1,000 columns, 1,000,000 characters; per-sheet Excel reads; legacy `.doc`/`.xls`; no OCR.
 - Cold start: EWS import ~0.3 s; full plugin load ~0.4 s, RSS ~105 MB; first EWS call adds ~0.45 s (live).

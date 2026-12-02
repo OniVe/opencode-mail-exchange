@@ -8,22 +8,26 @@ import { MailService } from "../src/service"
 import { openStore } from "../src/store"
 import type { MessageSummary } from "../src/types"
 
-const baseConfig = () => ({
-  id: "default",
-  ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
-  username: "CORP\\bot",
-  password: "secret",
-  selfAddress: "bot@example.com",
-  storage: "metadata" as const,
-  dataDir: mkdtempSync(path.join(tmpdir(), "mail-store-")),
-  maxMessages: 100,
-  retentionDays: 365,
-  maxBodyBytes: 1000,
-  syncIntervalMinutes: 5,
-  allowSend: true,
-  requestTimeoutMs: 30_000,
-  codemode: false,
-})
+const baseConfig = () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "mail-store-"))
+  return {
+    id: "default",
+    ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
+    username: "CORP\\bot",
+    password: "secret",
+    selfAddress: "bot@example.com",
+    storage: "metadata" as const,
+    dataDir,
+    attachmentRoots: [dataDir],
+    maxMessages: 100,
+    retentionDays: 365,
+    maxBodyBytes: 1000,
+    syncIntervalMinutes: 5,
+    allowSend: true,
+    requestTimeoutMs: 30_000,
+    codemode: false,
+  }
+}
 
 const message = (id: string, subject: string, received: string): MessageSummary => ({
   id,
@@ -304,6 +308,76 @@ describe("resolveConfig", () => {
     const base = { ewsUrl: "https://mail/EWS/Exchange.asmx", username: "D\\u", password: "p" }
     for (const allowSend of ["maybe", "disabled", 2, {}, "true-ish"]) {
       expect(() => resolveConfig({ ...base, allowSend }, {})).toThrow(ConfigError)
+    }
+  })
+
+  test("attachmentRoots default to dataDir and the working directory", () => {
+    const base = { ewsUrl: "https://mail/EWS/Exchange.asmx", username: "D\\u", password: "p" }
+    const dataDir = mkdtempSync(path.join(tmpdir(), "mail-roots-"))
+    const config = resolveConfig({ ...base, dataDir }, {})
+    expect(config.attachmentRoots).toEqual([path.resolve(dataDir), path.resolve(process.cwd())])
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  test("attachmentRoots come from an array or a ';'-separated env value", () => {
+    const base = { ewsUrl: "https://mail/EWS/Exchange.asmx", username: "D\\u", password: "p" }
+    const first = mkdtempSync(path.join(tmpdir(), "mail-root-a-"))
+    const second = mkdtempSync(path.join(tmpdir(), "mail-root-b-"))
+    try {
+      const fromEnv = resolveConfig(base, { MAIL_ATTACHMENT_ROOTS: `${first};${second}` })
+      expect(fromEnv.attachmentRoots).toEqual([path.resolve(first), path.resolve(second)])
+
+      const fromOption = resolveConfig(
+        { ...base, attachmentRoots: [first, "relative/root"] },
+        {
+          MAIL_ATTACHMENT_ROOTS: second,
+        },
+      )
+      expect(fromOption.attachmentRoots).toEqual([path.resolve(first), path.resolve("relative/root")])
+
+      expect(() => resolveConfig({ ...base, attachmentRoots: "C:\\one" }, {})).toThrow(ConfigError)
+      expect(() => resolveConfig({ ...base, attachmentRoots: [""] }, {})).toThrow(ConfigError)
+      expect(() => resolveConfig({ ...base, attachmentRoots: [42] }, {})).toThrow(ConfigError)
+    } finally {
+      rmSync(first, { recursive: true, force: true })
+      rmSync(second, { recursive: true, force: true })
+    }
+  })
+
+  test("accounts inherit attachmentRoots; defaults follow the per-account dataDir", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mail-roots-accounts-"))
+    const shared = mkdtempSync(path.join(tmpdir(), "mail-roots-shared-"))
+    const own = mkdtempSync(path.join(tmpdir(), "mail-roots-own-"))
+    try {
+      const accounts = resolveAccounts(
+        {
+          dataDir: root,
+          ewsUrl: "https://mail/EWS/Exchange.asmx",
+          username: "D\\u",
+          password: "p",
+          attachmentRoots: [shared],
+          accounts: [{ id: "a" }, { id: "b", attachmentRoots: [own] }],
+        },
+        {},
+      )
+      expect(accounts[0]?.attachmentRoots).toEqual([path.resolve(shared)])
+      expect(accounts[1]?.attachmentRoots).toEqual([path.resolve(own)])
+
+      const defaults = resolveAccounts(
+        {
+          dataDir: root,
+          ewsUrl: "https://mail/EWS/Exchange.asmx",
+          username: "D\\u",
+          password: "p",
+          accounts: [{ id: "a" }],
+        },
+        {},
+      )
+      expect(defaults[0]?.attachmentRoots).toEqual([path.resolve(path.join(root, "a")), path.resolve(process.cwd())])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(shared, { recursive: true, force: true })
+      rmSync(own, { recursive: true, force: true })
     }
   })
 })

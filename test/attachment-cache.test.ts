@@ -19,6 +19,7 @@ const config = (storage: MailConfig["storage"] = "full"): MailConfig => {
     selfAddress: "bot@example.com",
     storage,
     dataDir,
+    attachmentRoots: [dataDir],
     maxMessages: 100,
     retentionDays: 365,
     maxBodyBytes: 1000,
