@@ -7,22 +7,26 @@ import type { MailConfig } from "../src/config"
 import { openStore } from "../src/store"
 import type { MessageSummary } from "../src/types"
 
-const config = (): MailConfig => ({
-  id: "default",
-  ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
-  username: "CORP\\bot",
-  password: "secret",
-  selfAddress: "bot@example.com",
-  storage: "full",
-  dataDir: mkdtempSync(path.join(tmpdir(), "mail-search-")),
-  maxMessages: 100,
-  retentionDays: 365,
-  maxBodyBytes: 1000,
-  syncIntervalMinutes: 5,
-  allowSend: true,
-  requestTimeoutMs: 30_000,
-  codemode: false,
-})
+const config = (): MailConfig => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "mail-search-"))
+  return {
+    id: "default",
+    ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
+    username: "CORP\\bot",
+    password: "secret",
+    selfAddress: "bot@example.com",
+    storage: "full",
+    dataDir,
+    attachmentRoots: [dataDir],
+    maxMessages: 100,
+    retentionDays: 365,
+    maxBodyBytes: 1000,
+    syncIntervalMinutes: 5,
+    allowSend: true,
+    requestTimeoutMs: 30_000,
+    codemode: false,
+  }
+}
 
 const message = (id: string, received: string, overrides: Partial<MessageSummary> = {}): MessageSummary => ({
   id,

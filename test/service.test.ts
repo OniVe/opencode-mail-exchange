@@ -5,22 +5,26 @@ import path from "node:path"
 import type { MailConfig } from "../src/config"
 import { MailService } from "../src/service"
 
-const config = (requestTimeoutMs: number): MailConfig => ({
-  id: "default",
-  ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
-  username: "CORP\\bot",
-  password: "secret",
-  selfAddress: "bot@example.com",
-  storage: "off",
-  dataDir: mkdtempSync(path.join(tmpdir(), "mail-service-")),
-  maxMessages: 100,
-  retentionDays: 365,
-  maxBodyBytes: 1000,
-  syncIntervalMinutes: 5,
-  allowSend: true,
-  requestTimeoutMs,
-  codemode: false,
-})
+const config = (requestTimeoutMs: number): MailConfig => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "mail-service-"))
+  return {
+    id: "default",
+    ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
+    username: "CORP\\bot",
+    password: "secret",
+    selfAddress: "bot@example.com",
+    storage: "off",
+    dataDir,
+    attachmentRoots: [dataDir],
+    maxMessages: 100,
+    retentionDays: 365,
+    maxBodyBytes: 1000,
+    syncIntervalMinutes: 5,
+    allowSend: true,
+    requestTimeoutMs,
+    codemode: false,
+  }
+}
 
 /** The shape `@ewsjs/xhr` really produces on Bun for both a timeout and a TLS rejection. */
 const xhrSymptom = () => ({

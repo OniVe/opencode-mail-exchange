@@ -1,6 +1,6 @@
 # Roadmap
 
-Текущее состояние: 304 теста; цикл аудита 2026-10-26 (XHR-провайдер) — ready; опубликован 0.5.0; чтение вложений (включая legacy .doc/.xls и on-demand кэш) — в работе; ответы с сохранением цепочки (`In-Reply-To`/`References` + `replyToId` для `mail_send`/`mail_draft`) реализованы, `mail_get` отдаёт `internetMessageId`/`inReplyTo`/`references`; `mail_forward` реализован — серверный EWS-forward сохраняет оригинальное тело и вложения, `bodyPrefix` встаёт выше цитаты, есть `saveCopy`, `thread: "keep"`/`"new"` (new: draft → очистка и проверка `In-Reply-To`/`References` → отправка, fail closed), self-send warning и понятная ошибка для id из другого ящика. Ниже — запланированные фичи, не входящие в v0.1.
+Текущее состояние: 325 тестов; цикл аудита 2026-10-26 (XHR-провайдер) — ready; опубликован 0.5.0; чтение вложений (включая legacy .doc/.xls и on-demand кэш) — в работе; ответы с сохранением цепочки (`In-Reply-To`/`References` + `replyToId` для `mail_send`/`mail_draft`) реализованы, `mail_get` отдаёт `internetMessageId`/`inReplyTo`/`references`; `mail_forward` реализован — серверный EWS-forward сохраняет оригинальное тело и вложения, `bodyPrefix` встаёт выше цитаты, есть `saveCopy`, `thread: "keep"`/`"new"` (new: draft → очистка и проверка `In-Reply-To`/`References` → отправка, fail closed), self-send warning и понятная ошибка для id из другого ящика; `mail_send`/`mail_draft` принимают `attachmentPaths` — локальный файл прикрепляется по пути в пределах `attachmentRoots`. Ниже — запланированные фичи, не входящие в v0.1.
 
 ## R1. Шифрование локального индекса SQLite
 
@@ -97,3 +97,13 @@ EWS в EXO: блокировка с 01.10.2026, shutdown 01.04.2027. Отдел�
 `word-extractor`/`@e965/xlsx`; OOXML — линейный `saxes`. При `storage: full` извлечённый текст
 кэшируется on-demand (`attachment_text` + `attachment_fts`), `mail_search` возвращает `attachmentMatch`.
 OCR сканированных PDF не поддерживается. CI — Linux/Windows/macOS.
+
+## R7. Вложения по локальному пути (`attachmentPaths`)
+
+**Приоритет:** P1. **Статус:** реализовано.
+
+`mail_send`/`mail_draft` принимают `attachmentPaths: string[]`: backend читает файл, проверяет `realpath` и
+allowlist `attachmentRoots` (опция или `MAIL_ATTACHMENT_ROOTS` через `;`, по умолчанию `[dataDir, process.cwd()]`),
+отклоняет каталоги, отсутствующие файлы и файлы >40 MB, кодирует в base64 и объединяет с `attachments` под
+общим лимитом 10. `mail_forward` не изменён, новое permission не добавлено. Покрыто тестами config/backend/tools,
+включая symlink escape и custom roots.

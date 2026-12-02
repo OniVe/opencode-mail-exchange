@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import {
   AffectedTaskOccurrence,
@@ -71,6 +71,7 @@ import type {
   MailBackend,
   MessageDetail,
   MessageSummary,
+  OutgoingAttachment,
   OutgoingMessage,
   SavedAttachment,
   SyncResult,
@@ -478,6 +479,87 @@ export const attachmentSavePath = (dataDir: string, messageId: string, attachmen
   // Windows device names are not files: prefix them so the saved path is real.
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i.test(base)) base = `_${base}`
   return path.join(dataDir, "attachments", digest, `${base}${extension}`)
+}
+
+/** Windows paths are case-insensitive; `path.relative` already compares them that way. */
+const isInsideRoot = (root: string, target: string): boolean => {
+  const relative = path.relative(root, target)
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+}
+
+/** Symlinks/junctions are resolved before the comparison; a missing root stays lexical. */
+const physicalRoot = async (root: string): Promise<string> => {
+  try {
+    return await realpath(root)
+  } catch {
+    return path.resolve(root)
+  }
+}
+
+/**
+ * Turns `OutgoingMessage.attachmentPaths` into regular base64 attachments. Only files that
+ * resolve inside `attachmentRoots` are read: an arbitrary absolute path is not accepted, and a
+ * symlink pointing outside a root is rejected after `realpath`. Every file is capped at 40 MB
+ * (also re-checked after the read in case it grew between `stat` and `readFile`).
+ */
+export async function resolveAttachmentPaths(
+  input: Pick<OutgoingMessage, "attachmentPaths">,
+  config: Pick<MailConfig, "attachmentRoots">,
+): Promise<OutgoingAttachment[]> {
+  const paths = input.attachmentPaths
+  if (paths === undefined) return []
+  if (!Array.isArray(paths)) throw new Error("attachmentPaths must be an array of file paths")
+  if (paths.length === 0) return []
+
+  const roots: string[] = []
+  for (const root of config.attachmentRoots ?? []) roots.push(await physicalRoot(root))
+
+  const result: OutgoingAttachment[] = []
+  for (const entry of paths) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new Error("attachmentPaths must contain non-empty strings")
+    }
+    const requested = entry.trim()
+    let realPath: string
+    try {
+      realPath = await realpath(requested)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") throw new Error(`attachment not found: ${requested}`)
+      throw new Error(`cannot resolve attachment path ${requested}: ${errorText(error)}`)
+    }
+    let stats: Awaited<ReturnType<typeof stat>>
+    try {
+      stats = await stat(realPath)
+    } catch (error) {
+      throw new Error(`cannot read attachment ${requested}: ${errorText(error)}`)
+    }
+    if (!stats.isFile()) throw new Error(`attachment is not a file: ${requested}`)
+    if (!roots.some((root) => isInsideRoot(root, realPath))) {
+      throw new Error(`attachment path is outside allowed roots: ${requested}`)
+    }
+    if (stats.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(
+        `attachment is too large: ${requested} is ${Math.ceil(stats.size / 1024 / 1024)} MB ` +
+          `(max ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`,
+      )
+    }
+    let data: Buffer
+    try {
+      data = await readFile(realPath)
+    } catch (error) {
+      throw new Error(`cannot read attachment ${requested}: ${errorText(error)}`)
+    }
+    if (data.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(
+        `attachment is too large: ${requested} is ${Math.ceil(data.length / 1024 / 1024)} MB ` +
+          `(max ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`,
+      )
+    }
+    const name = safeAttachmentName(path.basename(realPath)) || "attachment"
+    result.push({ name, contentBase64: data.toString("base64") })
+  }
+  return result
 }
 
 const limitAttachment = (value: AttachmentText, maxChars: number): AttachmentText => {
@@ -947,7 +1029,8 @@ export class EwsBackend implements MailBackend {
   }
 
   async send(input: OutgoingMessage & { saveCopy?: boolean }): Promise<{ sent: true }> {
-    const message = this.buildMessage(await this.resolveThreading(input))
+    const outgoing = await this.withResolvedAttachments(input)
+    const message = this.buildMessage(await this.resolveThreading(outgoing))
     // EWS does not return an item id for `Send`: only the acceptance of the request is known.
     if (input.saveCopy !== false) await message.SendAndSaveCopy()
     else await message.Send()
@@ -1088,7 +1171,8 @@ export class EwsBackend implements MailBackend {
   }
 
   async saveDraft(input: OutgoingMessage): Promise<{ id: string }> {
-    const message = this.buildMessage(await this.resolveThreading(input))
+    const outgoing = await this.withResolvedAttachments(input)
+    const message = this.buildMessage(await this.resolveThreading(outgoing))
     await message.Save()
     return { id: message.Id?.UniqueId ?? "" }
   }
@@ -1444,6 +1528,26 @@ export class EwsBackend implements MailBackend {
       `message ${id} not found in account ${this.config.selfAddress}; ` +
         "check the account/folder (the id must belong to this mailbox)",
     )
+  }
+
+  /**
+   * Reads `attachmentPaths` before any EWS call (including the `replyToId` bind) and merges
+   * them with the already-base64 `attachments`, enforcing the per-message count once.
+   */
+  private async withResolvedAttachments(input: OutgoingMessage): Promise<OutgoingMessage> {
+    const declared =
+      (Array.isArray(input.attachmentPaths) ? input.attachmentPaths.length : 0) + (input.attachments?.length ?? 0)
+    // Reject an over-limit request before reading any file into memory; the merged check below
+    // stays authoritative (resolveAttachmentPaths adds exactly one entry per path).
+    if (declared > MAX_ATTACHMENTS) {
+      throw new Error(`Too many attachments: ${declared} (max ${MAX_ATTACHMENTS} per message)`)
+    }
+    const fromPaths = await resolveAttachmentPaths(input, this.config)
+    const attachments = [...(input.attachments ?? []), ...fromPaths]
+    if (attachments.length > MAX_ATTACHMENTS) {
+      throw new Error(`Too many attachments: ${attachments.length} (max ${MAX_ATTACHMENTS} per message)`)
+    }
+    return { ...input, attachments }
   }
 
   /**

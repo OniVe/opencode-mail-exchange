@@ -13,6 +13,12 @@ export interface MailConfig {
   caFile?: string
   storage: StorageMode
   dataDir: string
+  /**
+   * Directories that `mail_send`/`mail_draft` may attach files from via `attachmentPaths`.
+   * Paths are absolute and normalized; a file is allowed only when its real path is inside one
+   * of these roots (symlinks are resolved first).
+   */
+  attachmentRoots: string[]
   maxMessages: number
   retentionDays: number
   maxBodyBytes: number
@@ -124,6 +130,37 @@ const asStorageMode = (value: unknown): StorageMode | undefined => {
   throw new ConfigError(`storage must be one of: off, metadata, full; got ${JSON.stringify(value)}`)
 }
 
+/**
+ * Allowlist for `attachmentPaths`. The plugin option is an array of paths; the env var is a
+ * `;`-separated list (Windows-friendly, so a comma in a folder name is safe). Relative roots
+ * resolve against the process working directory.
+ */
+const asAttachmentRoots = (value: unknown, source: "option" | "env"): string[] | undefined => {
+  if (value === undefined || value === null || value === "") return undefined
+  let entries: unknown[]
+  if (Array.isArray(value)) entries = value
+  else if (source === "env" && typeof value === "string") entries = value.split(";")
+  else if (source === "option") {
+    throw new ConfigError(`attachmentRoots must be an array of paths: ${JSON.stringify(value)}`)
+  } else throw new ConfigError(`MAIL_ATTACHMENT_ROOTS must be a ";"-separated list of paths`)
+
+  const roots: string[] = []
+  for (const entry of entries) {
+    const root = asString(entry)
+    if (!root) {
+      throw new ConfigError(`attachmentRoots entries must be non-empty paths: ${JSON.stringify(value)}`)
+    }
+    roots.push(normalizeWin32Path(path.resolve(root)))
+  }
+  return roots
+}
+
+/** Default allowlist: the plugin data directory and the current working directory. */
+const defaultAttachmentRoots = (dataDir: string): string[] => [
+  normalizeWin32Path(dataDir),
+  normalizeWin32Path(path.resolve(process.cwd())),
+]
+
 export const accountKey = (username: string): string =>
   createHash("sha256").update(username.toLowerCase()).digest("hex").slice(0, 16)
 
@@ -179,7 +216,14 @@ export function resolveAccounts(options: unknown, env: NodeJS.ProcessEnv = proce
       throw new ConfigError(`accounts "${clash}" and "${id}" resolve to the same dataDir: ${dataDir}`)
     }
     dirs.set(dirKey, id)
-    return { ...config, id, dataDir, codemode }
+    // `resolveConfig` computed the defaults from the pre-account dataDir; with a shared root the
+    // account directory is `<root>/<id>`, so recompute the default allowlist for this account.
+    const rootsSource = Object.hasOwn(entry, "attachmentRoots") ? entry.attachmentRoots : opts.attachmentRoots
+    const attachmentRoots =
+      asAttachmentRoots(rootsSource, "option") ??
+      asAttachmentRoots(env.MAIL_ATTACHMENT_ROOTS, "env") ??
+      defaultAttachmentRoots(dataDir)
+    return { ...config, id, dataDir, attachmentRoots, codemode }
   })
 }
 
@@ -215,6 +259,11 @@ export function resolveConfig(options: unknown, env: NodeJS.ProcessEnv = process
   // bun:sqlite resolves these namespaces unpredictably (trailing dots are dropped,
   // `\\.\C:\dir` aliases `C:\dir`), so an account could silently share another index.
   assertDataDirSupported(dataDir)
+  const resolvedDataDir = normalizeWin32Path(dataDir)
+  const attachmentRoots =
+    asAttachmentRoots(opts.attachmentRoots, "option") ??
+    asAttachmentRoots(env.MAIL_ATTACHMENT_ROOTS, "env") ??
+    defaultAttachmentRoots(resolvedDataDir)
 
   return {
     id,
@@ -224,7 +273,8 @@ export function resolveConfig(options: unknown, env: NodeJS.ProcessEnv = process
     selfAddress,
     caFile,
     storage: asStorageMode(opts.storage ?? env.MAIL_STORAGE) ?? "metadata",
-    dataDir: normalizeWin32Path(dataDir),
+    dataDir: resolvedDataDir,
+    attachmentRoots,
     maxMessages: Math.min(asInt(opts.maxMessages ?? env.MAIL_MAX_MESSAGES, 2000), 20_000),
     retentionDays: Math.min(asInt(opts.retentionDays ?? env.MAIL_RETENTION_DAYS, 365), 3650),
     maxBodyBytes: Math.min(asInt(opts.maxBodyBytes ?? env.MAIL_MAX_BODY_BYTES, 100_000), 1_000_000),

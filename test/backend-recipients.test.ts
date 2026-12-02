@@ -8,22 +8,26 @@ import type { MailConfig } from "../src/config"
 import { openStore } from "../src/store"
 import type { MessageSummary } from "../src/types"
 
-const config = (storage: MailConfig["storage"] = "metadata", requestTimeoutMs = 30_000): MailConfig => ({
-  id: "default",
-  ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
-  username: "CORP\\bot",
-  password: "secret",
-  selfAddress: "bot@example.com",
-  storage,
-  dataDir: mkdtempSync(path.join(tmpdir(), "mail-recipients-")),
-  maxMessages: 100,
-  retentionDays: 365,
-  maxBodyBytes: 1000,
-  syncIntervalMinutes: 5,
-  allowSend: true,
-  requestTimeoutMs,
-  codemode: false,
-})
+const config = (storage: MailConfig["storage"] = "metadata", requestTimeoutMs = 30_000): MailConfig => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "mail-recipients-"))
+  return {
+    id: "default",
+    ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
+    username: "CORP\\bot",
+    password: "secret",
+    selfAddress: "bot@example.com",
+    storage,
+    dataDir,
+    attachmentRoots: [dataDir],
+    maxMessages: 100,
+    retentionDays: 365,
+    maxBodyBytes: 1000,
+    syncIntervalMinutes: 5,
+    allowSend: true,
+    requestTimeoutMs,
+    codemode: false,
+  }
+}
 
 const message = (id: string, to: string[] = [], cc?: string[]): MessageSummary => ({
   id,

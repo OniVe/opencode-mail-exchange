@@ -85,6 +85,13 @@ const outgoingSchema = {
     body: { type: "string", maxLength: 1_000_000 },
     bodyType: { type: "string", enum: ["text", "html"], description: "Body format, default text" },
     attachments: { type: "array", items: attachmentSchema, maxItems: 10 },
+    attachmentPaths: {
+      type: "array",
+      items: { type: "string", maxLength: 4096 },
+      maxItems: 10,
+      description:
+        "local files to attach; must be under dataDir/attachmentRoots; max 40 MB each (10 files total with `attachments`)",
+    },
     inReplyTo: {
       type: "string",
       maxLength: 998,

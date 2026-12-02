@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
@@ -23,22 +23,26 @@ import { openStore } from "../src/store"
 import type { MessageSummary } from "../src/types"
 import { type AccountCredentials, withAccount } from "../src/xhr-router"
 
-const config = (): MailConfig => ({
-  id: "default",
-  ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
-  username: "CORP\\bot",
-  password: "secret",
-  selfAddress: "bot@example.com",
-  storage: "full",
-  dataDir: mkdtempSync(path.join(tmpdir(), "mail-backend-")),
-  maxMessages: 100,
-  retentionDays: 365,
-  maxBodyBytes: 1000,
-  syncIntervalMinutes: 5,
-  allowSend: true,
-  requestTimeoutMs: 30_000,
-  codemode: false,
-})
+const config = (): MailConfig => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "mail-backend-"))
+  return {
+    id: "default",
+    ewsUrl: "https://mail.example.com/EWS/Exchange.asmx",
+    username: "CORP\\bot",
+    password: "secret",
+    selfAddress: "bot@example.com",
+    storage: "full",
+    dataDir,
+    attachmentRoots: [dataDir],
+    maxMessages: 100,
+    retentionDays: 365,
+    maxBodyBytes: 1000,
+    syncIntervalMinutes: 5,
+    allowSend: true,
+    requestTimeoutMs: 30_000,
+    codemode: false,
+  }
+}
 
 const message = (id: string): MessageSummary => ({
   id,
@@ -106,6 +110,210 @@ describe("attachment limits", () => {
     ).rejects.toThrow(/Attachment too large: big\.bin/)
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+})
+
+describe("attachment paths", () => {
+  const captureSender = (cfg: MailConfig) => {
+    const backend = new EwsBackend(cfg, openStore(cfg))
+    const service = createEwsService(cfg)
+    const sent: EmailMessage[] = []
+    ;(service as unknown as { CreateItem: unknown }).CreateItem = async (...args: unknown[]) => {
+      const item = args[0] as EmailMessage
+      sent.push(item)
+      // A real CreateItem response assigns ids to the item and its attachments, after which the
+      // library's `Attachments.Save()` has nothing left to create. Without this, the test stub
+      // would fall into the separate CreateAttachment path (the item has no id yet).
+      const bag = (
+        item as unknown as {
+          PropertyBag: { loading: boolean; _setItem: (schema: unknown, value: unknown) => void }
+        }
+      ).PropertyBag
+      bag.loading = true
+      bag._setItem(ItemSchema.Id, new ItemId(`sent-${sent.length}=`))
+      bag.loading = false
+      for (const attachment of item.Attachments.GetEnumerator()) {
+        ;(attachment as unknown as { Id?: string }).Id = `att-${sent.length}=`
+      }
+      return item
+    }
+    // `EmailMessage` with attachments saves a draft first and then sends it via `SendItem`.
+    ;(service as unknown as { SendItem: unknown }).SendItem = async () => undefined
+    ;(backend as unknown as { service: unknown }).service = service
+    return { backend, sent, service }
+  }
+
+  const xmlOf = (service: ReturnType<typeof createEwsService>, message: EmailMessage): string => {
+    const writer = new EwsServiceXmlWriter(service)
+    ;(message as unknown as { WriteToXml: (target: EwsServiceXmlWriter) => void }).WriteToXml(writer)
+    return writer.GetXML(true)
+  }
+
+  const attachmentsOf = (message: EmailMessage): Array<{ Name?: string; Base64Content?: string }> =>
+    message.Attachments.GetEnumerator() as unknown as Array<{ Name?: string; Base64Content?: string }>
+
+  const writeFile = (dir: string, name: string, content: string): string => {
+    mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, name)
+    writeFileSync(file, content)
+    return file
+  }
+
+  test("attaches a local file inside dataDir and serializes its name and base64 content", async () => {
+    const cfg = config()
+    const content = "<html><body>Lesresurs</body></html>"
+    const file = writeFile(path.join(cfg.dataDir, "attachments"), "Lesresurs_Architecture.html", content)
+    const { backend, sent, service } = captureSender(cfg)
+
+    await backend.send({
+      to: ["bot@example.com"],
+      subject: "Architecture",
+      body: "See attached",
+      attachmentPaths: [file],
+    })
+
+    expect(sent).toHaveLength(1)
+    const attachments = attachmentsOf(sent[0] as EmailMessage)
+    expect(attachments).toHaveLength(1)
+    expect(attachments[0]?.Name).toBe("Lesresurs_Architecture.html")
+    expect(attachments[0]?.Base64Content).toBe(Buffer.from(content).toString("base64"))
+    const xml = xmlOf(service, sent[0] as EmailMessage)
+    expect(xml).toContain("<t:Name>Lesresurs_Architecture.html</t:Name>")
+    expect(xml).toContain(`<t:Content>${Buffer.from(content).toString("base64")}</t:Content>`)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("merges attachmentPaths with base64 attachments; draft gets both", async () => {
+    const cfg = config()
+    const file = writeFile(path.join(cfg.dataDir, "attachments"), "local.txt", "local")
+    const { backend, sent } = captureSender(cfg)
+
+    await backend.saveDraft({
+      to: ["bot@example.com"],
+      subject: "s",
+      body: "b",
+      attachments: [{ name: "inline.txt", contentBase64: Buffer.from("inline").toString("base64") }],
+      attachmentPaths: [file],
+    })
+
+    expect(sent).toHaveLength(1)
+    const attachments = attachmentsOf(sent[0] as EmailMessage)
+    expect(attachments.map((entry) => entry.Name)).toEqual(["inline.txt", "local.txt"])
+    expect(attachments[1]?.Base64Content).toBe(Buffer.from("local").toString("base64"))
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects more than 10 combined attachments before touching EWS", async () => {
+    const cfg = config()
+    const file = writeFile(path.join(cfg.dataDir, "attachments"), "one.txt", "one")
+    const { backend, sent } = captureSender(cfg)
+    const attachments = Array.from({ length: 10 }, (_, index) => ({
+      name: `f${index}.txt`,
+      contentBase64: "eA==",
+    }))
+
+    await expect(
+      backend.saveDraft({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        attachments,
+        attachmentPaths: [file],
+      }),
+    ).rejects.toThrow(/Too many attachments: 11/)
+    expect(sent).toHaveLength(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects a file outside attachmentRoots before touching EWS", async () => {
+    const cfg = config()
+    const outsideDir = mkdtempSync(path.join(tmpdir(), "mail-outside-"))
+    const outside = writeFile(outsideDir, "secret.txt", "secret")
+    const { backend, sent } = captureSender(cfg)
+
+    await expect(
+      backend.saveDraft({ to: ["bot@example.com"], subject: "s", body: "b", attachmentPaths: [outside] }),
+    ).rejects.toThrow(/attachment path is outside allowed roots/)
+    expect(sent).toHaveLength(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  })
+
+  test("rejects a directory and a missing path", async () => {
+    const cfg = config()
+    const dir = path.join(cfg.dataDir, "attachments")
+    mkdirSync(dir, { recursive: true })
+    const { backend, sent } = captureSender(cfg)
+
+    await expect(
+      backend.saveDraft({ to: ["bot@example.com"], subject: "s", body: "b", attachmentPaths: [dir] }),
+    ).rejects.toThrow(/attachment is not a file/)
+    await expect(
+      backend.saveDraft({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        attachmentPaths: [path.join(dir, "missing.txt")],
+      }),
+    ).rejects.toThrow(/attachment not found/)
+    expect(sent).toHaveLength(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("a custom attachmentRoots list accepts a file outside dataDir", async () => {
+    const custom = mkdtempSync(path.join(tmpdir(), "mail-attach-root-"))
+    const cfg: MailConfig = { ...config(), attachmentRoots: [custom] }
+    const file = writeFile(custom, "report.txt", "report")
+    const { backend, sent } = captureSender(cfg)
+
+    await backend.send({ to: ["bot@example.com"], subject: "s", body: "b", attachmentPaths: [file] })
+    expect(attachmentsOf(sent[0] as EmailMessage).map((entry) => entry.Name)).toEqual(["report.txt"])
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+    rmSync(custom, { recursive: true, force: true })
+  })
+
+  test("rejects a symlink that escapes its root (after realpath)", async () => {
+    const cfg = config()
+    const outsideDir = mkdtempSync(path.join(tmpdir(), "mail-link-target-"))
+    writeFile(outsideDir, "secret.txt", "secret")
+    const link = path.join(cfg.dataDir, "escape")
+    try {
+      // A junction usually works on Windows without the symlink privilege.
+      symlinkSync(outsideDir, link, process.platform === "win32" ? "junction" : "dir")
+    } catch {
+      // The runtime/user cannot create links: the realpath escape check is still covered by the
+      // outside-root test above.
+      rmSync(cfg.dataDir, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+      return
+    }
+    const { backend, sent } = captureSender(cfg)
+
+    await expect(
+      backend.saveDraft({
+        to: ["bot@example.com"],
+        subject: "s",
+        body: "b",
+        attachmentPaths: [path.join(link, "secret.txt")],
+      }),
+    ).rejects.toThrow(/attachment path is outside allowed roots/)
+    expect(sent).toHaveLength(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
   })
 })
 

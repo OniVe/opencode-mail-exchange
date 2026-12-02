@@ -132,6 +132,11 @@ export interface OutgoingMessage {
   body: string
   bodyType?: "html" | "text"
   attachments?: OutgoingAttachment[]
+  /**
+   * Local files to attach. Read and converted to base64 by the backend; each path must resolve
+   * (after `realpath`) to a file inside one of `attachmentRoots`, max 40 MB per file.
+   */
+  attachmentPaths?: string[]
   /** RFC 5322 Message-ID, на который отвечаем. */
   inReplyTo?: string
   /** Цепочка предков (Message-ID, старые первыми). */

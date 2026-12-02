@@ -224,6 +224,7 @@ URL, логин и пароль не имеют значений по умолч
 | `selfAddress` | `MAIL_SELF` | часть username (локальная часть, не адрес) | адрес ящика |
 | `storage` | `MAIL_STORAGE` | `metadata` | `off` / `metadata` / `full`; неизвестное значение — `ConfigError` |
 | `dataDir` | `MAIL_DATA_DIR` | `%LOCALAPPDATA%\opencode\mail-exchange\<hash>` / `~/.local/share/...` | корень; при `accounts` — `<dataDir>/<id>`, если аккаунт не задал свой `dataDir`; `<hash>` = `sha256(lowercase username)[:16]` |
+| `attachmentRoots` | `MAIL_ATTACHMENT_ROOTS` | `[dataDir, process.cwd()]` | allowlist локальных каталогов для `attachmentPaths` в `mail_send`/`mail_draft`; в опции — массив, в env — список через `;`; относительные пути считаются от `cwd`; symlink раскрываются до проверки |
 | `maxMessages` | `MAIL_MAX_MESSAGES` | 2000 (max 20000) | размер локального индекса; дробное усекается, минимум 1 |
 | `retentionDays` | `MAIL_RETENTION_DAYS` | 365 (max 3650) | TTL записей |
 | `maxBodyBytes` | `MAIL_MAX_BODY_BYTES` | 100000 (max 1 000 000) | обрезка тела, байты UTF-8 |
@@ -256,8 +257,8 @@ URL, логин и пароль не имеют значений по умолч
 | `mail_delete` | удалить по id; soft (в «Удаленные»; старый id становится недействительным) или `hard: true` (безвозвратно) |
 | `mail_empty_deleted` | безвозвратно удалить элементы верхнего уровня «Удаленных» (подпапки остаются); требует `confirm: true` |
 | `mail_sync` | инкрементальный `SyncFolderItems`; `{synced, complete}` |
-| `mail_draft` | создать черновик; `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
-| `mail_send` | отправить; копия по умолчанию сохраняется в «Отправленные» (`SendAndSaveCopy`), `saveCopy: false` отключает; `{sent: true}` (EWS не возвращает id); `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
+| `mail_draft` | создать черновик; `attachmentPaths` прикрепляет локальные файлы; `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
+| `mail_send` | отправить; `attachmentPaths` прикрепляет локальные файлы; копия по умолчанию сохраняется в «Отправленные» (`SendAndSaveCopy`), `saveCopy: false` отключает; `{sent: true}` (EWS не возвращает id); `replyToId` или явные `inReplyTo`/`references` сохраняют цепочку |
 | `mail_forward` | серверная пересылка: оригинальное тело и вложения сохраняются (`ReferenceItemId`), `bodyPrefix` вставляется выше цитаты, тема по умолчанию `Fwd: <исходная>`, `saveCopy` по умолчанию true, `thread: "keep"` (по умолчанию) сохраняет цепочку, `"new"` очищает `In-Reply-To`/`References` перед отправкой, `{sent: true}` и `warning` при self-send |
 | `mail_calendar` | события за период |
 | `mail_contacts` | контакты; `query` сканирует до 500 контактов страницами |
@@ -293,6 +294,19 @@ Bun не ограничивается: пик пропорционален вх�
 отклоняется с ошибкой, а не разбирается частично.
 
 `mail_save_attachment` сохраняет исходный файл в `<dataDir>/attachments/<hash>/<name>` (только туда; имя санитизируется, расширение сохраняется) и возвращает абсолютный путь, имя записанного файла, размер и sha256 — агент может разобрать большой файл своим кодом. Лимит тот же — 20 MiB.
+
+`mail_send` и `mail_draft` умеют прикреплять локальный файл по пути через `attachmentPaths` (массив строк), без base64 в аргументах tool-вызова. Это покрывает файлы вне ящика: например, `.html`, сохранённый из Apple Mail, или файл, скачанный `mail_save_attachment`:
+
+```json
+{
+  "to": ["alice@example.com"],
+  "subject": "Architecture",
+  "body": "See attached.",
+  "attachmentPaths": ["C:/Users/me/Documents/Lesresurs_Architecture.html"]
+}
+```
+
+Путь должен после `realpath` (symlink/junction раскрываются) указывать на обычный файл внутри одного из `attachmentRoots`. Если путь вне всех roots, вызов падает до EWS с `attachment path is outside allowed roots: ...`; каталог, отсутствующий путь и файл больше 40 MiB отвергаются как `attachment is not a file`, `attachment not found` и `attachment is too large`. По умолчанию allowlist — `[dataDir, process.cwd()]`; папку вне их нужно добавить явно: `"attachmentRoots": ["C:/Users/me/Documents"]` или `MAIL_ATTACHMENT_ROOTS=C:\Users\me\Documents;D:\mail`. `attachmentPaths` и base64-`attachments` можно комбинировать, но суммарный лимит — те же 10 вложений на письмо. Имя вложения в EWS — basename файла (control chars удаляются, не длиннее 120 символов).
 
 При `storage: full` извлечённый текст кэшируется по требованию в `attachment_text` + `attachment_fts`
 (фоновой загрузки нет) для писем, уже присутствующих в локальном индексе (сначала `mail_sync`). Повторное
@@ -453,8 +467,10 @@ plaintext-индекс окажется там. Держите его вне п�
 - HTML-тело: subject, body, имена получателей и вложений экранируются; без этого HTML сохраняется пустым
   без ошибки.
 - Inline-картинки: `contentId` + `isInline`; HTML ссылается на `cid:<contentId>`.
-- Вложения: 40 MiB (41.9 MB) на вложение и 10 на письмо, проверяются до EWS. Это лимиты на вложение/количество,
-  не на суммарный запрос: 413 возможен, если суммарный запрос превышает лимит IIS/EWS. Память ~3.5–4.2× размера.
+- Вложения: 40 MiB (41.9 MB) на вложение и 10 на письмо, проверяются до EWS; файлы из `attachmentPaths`
+  входят в те же лимиты и читаются только под `attachmentRoots` (symlink раскрываются до проверки).
+  Это лимиты на вложение/количество, не на суммарный запрос: 413 возможен, если суммарный запрос превышает
+  лимит IIS/EWS. Память ~3.5–4.2× размера.
 - Чтение текста вложений: 20 MiB на файл, первые 200 страниц PDF, ZIP-лимиты 32 MiB/64 MiB, 50 листов /
   5 000 строк / 500 000 ячеек / 1 000 колонок, 1 000 000 символов; чтение по листам Excel; legacy `.doc`/`.xls`; OCR нет.
 - Холодный старт: импорт EWS ~0.3 с; полная загрузка плагина ~0.4 с, RSS ~105 МБ; первый EWS-вызов добавляет
