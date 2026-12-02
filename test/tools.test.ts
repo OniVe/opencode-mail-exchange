@@ -3,7 +3,7 @@ import type { Plugin } from "@opencode/plugin"
 import plugin from "../src/index"
 import type { MailService } from "../src/service"
 import { registerTools } from "../src/tools"
-import type { MailBackend, OutgoingMessage } from "../src/types"
+import type { ForwardMessage, MailBackend, OutgoingMessage } from "../src/types"
 
 let lastDelete: { ids: string[]; hard?: boolean } | undefined
 let lastAttachmentRead:
@@ -11,6 +11,7 @@ let lastAttachmentRead:
   | undefined
 let lastAttachmentSave: { id: string; attachmentId?: string; index?: number } | undefined
 let lastSend: (OutgoingMessage & { saveCopy?: boolean }) | undefined
+let lastForward: (ForwardMessage & { saveCopy?: boolean }) | undefined
 
 const backend: MailBackend = {
   listFolders: async () => [{ id: "1", name: "Inbox", unread: 2, total: 3 }],
@@ -81,6 +82,10 @@ const backend: MailBackend = {
   },
   send: async (input) => {
     lastSend = input
+    return { sent: true }
+  },
+  forward: async (input) => {
+    lastForward = input
     return { sent: true }
   },
   saveDraft: async () => ({ id: "draft" }),
@@ -157,6 +162,7 @@ describe("registerTools", () => {
       "sync",
       "draft",
       "send",
+      "forward",
       "calendar",
       "contacts",
     ])
@@ -272,7 +278,7 @@ describe("registerTools", () => {
     } as unknown as Plugin.Context
 
     await registerTools(ctx, coded)
-    expect(registered).toHaveLength(14)
+    expect(registered).toHaveLength(15)
     for (const tool of registered) expect(tool.options?.codemode).toBe(true)
   })
 
@@ -341,6 +347,7 @@ describe("registerTools", () => {
       sync: "mail.read",
       draft: "mail.draft",
       send: "mail.send",
+      forward: "mail.send",
       calendar: "mail.read",
       contacts: "mail.read",
     }
@@ -385,6 +392,34 @@ describe("registerTools", () => {
       expect(tool?.input.properties?.references?.type).toBe("array")
       expect(tool?.input.properties?.references?.maxItems).toBe(100)
     }
+  })
+
+  test("forward schema advertises thread keep/new and the prefix format", async () => {
+    type TestTool = {
+      name: string
+      input: { properties?: Record<string, { type?: string; enum?: unknown[] }> }
+    }
+    const registered: TestTool[] = []
+    const ctx = {
+      tool: {
+        transform: (callback: (editor: unknown) => void) => {
+          callback({
+            namespace: () => {},
+            add: (tool: TestTool) => registered.push(tool),
+            update: () => {},
+            remove: () => {},
+          })
+          return Promise.resolve({ dispose: async () => {} })
+        },
+      },
+    } as unknown as Plugin.Context
+
+    await registerTools(ctx, service)
+    const forward = registered.find((entry) => entry.name === "forward")
+    expect(forward?.input.properties?.thread?.type).toBe("string")
+    expect(forward?.input.properties?.thread?.enum).toEqual(["keep", "new"])
+    expect(forward?.input.properties?.bodyPrefixType?.type).toBe("string")
+    expect(forward?.input.properties?.bodyPrefixType?.enum).toEqual(["text", "html"])
   })
 })
 
@@ -472,6 +507,48 @@ describe("tool error surfacing", () => {
     expect(
       (await send?.execute({ to: ["bot@example.com"], subject: "s", body: "b", saveCopy: "yes" }))?.content,
     ).toContain("saveCopy must be a boolean")
+  })
+
+  test("mail_forward returns {sent: true} and passes saveCopy", async () => {
+    const tools = await capture(new Error("unused"), service)
+    const forward = tools.find((tool) => tool.name === "forward")
+    const result = await forward?.execute({ id: "abc=", to: ["bot@example.com"], bodyPrefix: "See below" })
+    expect(JSON.parse(result?.content ?? "null")).toEqual({ sent: true })
+    expect(lastForward?.id).toBe("abc=")
+    expect(lastForward?.to).toEqual(["bot@example.com"])
+    expect(lastForward?.bodyPrefix).toBe("See below")
+    expect(lastForward?.saveCopy).toBe(true)
+    expect(lastForward?.thread).toBeUndefined()
+    await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: false })
+    expect(lastForward?.saveCopy).toBe(false)
+    await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: true })
+    expect(lastForward?.saveCopy).toBe(true)
+    await forward?.execute({ id: "abc=", to: ["bot@example.com"], thread: "new" })
+    expect(lastForward?.thread).toBe("new")
+    expect((await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: "yes" }))?.content).toContain(
+      "saveCopy must be a boolean",
+    )
+  })
+
+  test("mail_forward surfaces the self-send warning from the backend", async () => {
+    const warning = "recipient BOT@example.com is the connected account (self-send)"
+    const original = backend.forward
+    ;(backend as unknown as { forward: unknown }).forward = async () => ({ sent: true, warning })
+    try {
+      const tools = await capture(new Error("unused"), service)
+      const result = await tools
+        .find((tool) => tool.name === "forward")
+        ?.execute({ id: "abc=", to: ["BOT@example.com"], cc: ["bot@example.com"] })
+      expect(JSON.parse(result?.content ?? "null")).toEqual({ sent: true, warning })
+    } finally {
+      ;(backend as unknown as { forward: unknown }).forward = original
+    }
+  })
+
+  test("mail_forward with allowSend=false is an ERROR result", async () => {
+    const tools = await capture(new Error("unused"))
+    const result = await tools.find((tool) => tool.name === "forward")?.execute({ id: "abc=", to: ["bot@example.com"] })
+    expect(result?.content).toContain("allowSend=false")
   })
 
   test("allowSend=false is an ERROR result, not a thrown tool", async () => {

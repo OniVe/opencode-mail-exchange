@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { sanitizeText } from "./attachments"
 import type { MailService } from "./service"
-import type { MailBackend, OutgoingMessage } from "./types"
+import type { ForwardMessage, MailBackend, OutgoingMessage } from "./types"
 
 const json = (value: unknown): string => JSON.stringify(value, null, 2)
 
@@ -104,6 +104,40 @@ const outgoingSchema = {
     },
   },
   required: ["to", "subject", "body"],
+  additionalProperties: false,
+} as const
+
+const forwardSchema = {
+  type: "object",
+  properties: {
+    account: accountField,
+    id: {
+      type: "string",
+      minLength: 1,
+      maxLength: 2048,
+      description: "EWS item id of the source message from mail_list/mail_get",
+    },
+    to: { type: "array", items: { type: "string" }, minItems: 1, description: "Recipient addresses" },
+    cc: { type: "array", items: { type: "string" }, description: "CC addresses" },
+    subject: {
+      type: "string",
+      maxLength: 512,
+      description: "Forward subject; default is `Fwd: <original subject>`",
+    },
+    bodyPrefix: {
+      type: "string",
+      maxLength: 1_000_000,
+      description: "Text inserted above the quoted original",
+    },
+    bodyPrefixType: { type: "string", enum: ["text", "html"], description: "Prefix format, default text" },
+    thread: {
+      type: "string",
+      enum: ["keep", "new"],
+      description: "keep (default) preserves the source conversation; new clears In-Reply-To/References before sending",
+    },
+    saveCopy: { type: "boolean", description: "Save a copy in Sent Items (SendAndSaveCopy); default true" },
+  },
+  required: ["id", "to"],
   additionalProperties: false,
 } as const
 
@@ -573,6 +607,33 @@ export async function registerTools(
           const saveCopy = requested !== false
           return {
             content: json(await run(typed, (backend) => backend.send({ ...typed, saveCopy }))),
+          }
+        } catch (error) {
+          return failure(error)
+        }
+      },
+    })
+
+    add({
+      name: "forward",
+      description:
+        "Forward an email immediately, preserving the original body and attachments (server-side EWS forward). `bodyPrefix` is prepended above the quoted original. `thread` defaults to keep (preserve the source conversation); new saves a draft, clears In-Reply-To/References, verifies the server cleared them, then sends. Requires the `mail.send` permission. A copy is kept in Sent Items by default (SendAndSaveCopy); set saveCopy: false to send without a copy.",
+      input: forwardSchema,
+      options: { namespace: "mail", codemode, permission: "mail.send" },
+      execute: async (input) => {
+        const typed = input as AccountInput & ForwardMessage
+        try {
+          // Inside try: a misconfigured account should be an ERROR result, not a thrown tool.
+          if (!service.config(typed.account).allowSend) {
+            return { content: "ERROR: sending is disabled (allowSend=false)", metadata: { error: true } }
+          }
+          const requested = (typed as { saveCopy?: unknown }).saveCopy
+          if (requested !== undefined && typeof requested !== "boolean") {
+            throw new Error("saveCopy must be a boolean")
+          }
+          const saveCopy = requested !== false
+          return {
+            content: json(await run(typed, (backend) => backend.forward({ ...typed, saveCopy }))),
           }
         } catch (error) {
           return failure(error)

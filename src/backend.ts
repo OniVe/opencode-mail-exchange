@@ -9,6 +9,7 @@ import {
   BodyType,
   CalendarView,
   ChangeType,
+  ConflictResolutionMode,
   ContactSchema,
   DateTime,
   DeleteMode,
@@ -27,6 +28,7 @@ import {
   PropertySet,
   SearchFilter,
   SendCancellationsMode,
+  ServiceError,
   ServiceResponseException,
   ServiceResult,
   SortDirection,
@@ -65,6 +67,7 @@ import type {
   ContactDto,
   DeleteResult,
   FolderDto,
+  ForwardMessage,
   MailBackend,
   MessageDetail,
   MessageSummary,
@@ -72,6 +75,7 @@ import type {
   SavedAttachment,
   SyncResult,
 } from "./types"
+import { type AccountCredentials, withAccount } from "./xhr-router"
 
 const CONTACT_PROPERTY_SET = new PropertySet(BasePropertySet.FirstClassProperties, [
   ContactSchema.DisplayName,
@@ -98,6 +102,9 @@ const REPLY_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [
   EmailMessageSchema.References,
   ItemSchema.InReplyTo,
 ])
+
+/** A forward only needs the source subject: body and attachments stay on the server. */
+const FORWARD_PROPERTY_SET = new PropertySet(BasePropertySet.IdOnly, [ItemSchema.Subject])
 
 /** RFC 5322 caps a header line at 998 characters. */
 const MAX_MESSAGE_ID_LENGTH = 998
@@ -484,6 +491,10 @@ const resultLabel = (result: ServiceResult): string =>
 /** A server-side rejection is definite; transport/parse errors may leave the outcome unknown. */
 const isExplicitServiceError = (error: unknown): boolean =>
   error instanceof ServiceResponseException || error instanceof BatchServiceResponseException
+
+/** An id from another mailbox looks like "not found" in the current account. */
+const isItemNotFound = (error: unknown): boolean =>
+  error instanceof ServiceResponseException && error.ErrorCode === ServiceError.ErrorItemNotFound
 
 /**
  * ErrorInvalidSyncStateData (237) or a message that explicitly ties a *synchronization
@@ -943,6 +954,139 @@ export class EwsBackend implements MailBackend {
     return { sent: true }
   }
 
+  async forward(input: ForwardMessage & { saveCopy?: boolean }): Promise<{ sent: true; warning?: string }> {
+    const id = checkItemId(input.id)
+    if (input.to.length === 0) throw new Error("At least one recipient is required")
+    if (input.thread !== undefined && input.thread !== "keep" && input.thread !== "new") {
+      throw new Error('thread must be "keep" or "new"')
+    }
+    // An unknown format must not silently become `text`: the caller asked for markup that
+    // would then be shown literally, with no signal that the request was downgraded.
+    if (input.bodyPrefixType !== undefined && input.bodyPrefixType !== "text" && input.bodyPrefixType !== "html") {
+      throw new Error('bodyPrefixType must be "text" or "html"')
+    }
+
+    let source: EmailMessage
+    try {
+      source = await EmailMessage.Bind(this.service, new ItemId(id), FORWARD_PROPERTY_SET)
+    } catch (error) {
+      if (isItemNotFound(error)) throw this.itemNotFound(id)
+      throw error
+    }
+
+    const response = source.CreateForward()
+    if (typeof input.bodyPrefix === "string" && input.bodyPrefix !== "") {
+      response.BodyPrefix = new MessageBody(
+        input.bodyPrefixType === "html" ? BodyType.HTML : BodyType.Text,
+        escapeXml(input.bodyPrefix),
+      )
+    }
+
+    const original = source.Subject ?? ""
+    const subject = input.subject?.trim()
+      ? input.subject
+      : /^\s*fwd?:/i.test(original)
+        ? original
+        : original
+          ? `Fwd: ${original}`
+          : "Fwd:"
+    response.Subject = escapeXml(subject)
+    for (const recipient of input.to) response.ToRecipients.Add(toEmailAddress(recipient))
+    for (const recipient of input.cc ?? []) response.CcRecipients.Add(toEmailAddress(recipient))
+
+    const self = this.config.selfAddress.toLowerCase()
+    const selfRecipient = [...input.to, ...(input.cc ?? [])]
+      .map(parseRecipient)
+      .find((recipient) => recipient.address.toLowerCase() === self)
+    const warning = selfRecipient
+      ? `recipient ${selfRecipient.address} is the connected account (self-send); ` +
+        "if you meant to send from another mailbox, check the account"
+      : undefined
+
+    if (input.thread === "new") {
+      let draftId = ""
+      // Set right before `Send`/`SendAndSaveCopy`: from that point the message may have been
+      // delivered (and the copy saved), so a failed call has an unknown outcome. Hard-deleting
+      // the draft then could delete the item Exchange actually sent or its saved copy.
+      let sendStarted = false
+      try {
+        const draft = await response.Save()
+        draftId = draft.Id?.UniqueId ?? ""
+        if (!draftId) throw new Error("Exchange did not return an id for the forward draft")
+        // Exchange copies the source threading headers into the forward draft; clear them and
+        // verify the server-side values before sending, so "new" never silently keeps a thread.
+        draft.InReplyTo = null as unknown as string
+        draft.References = null as unknown as string
+        await draft.Update(ConflictResolutionMode.AutoResolve)
+        const check = await EmailMessage.Bind(
+          this.service,
+          new ItemId(draftId),
+          new PropertySet(BasePropertySet.IdOnly, [ItemSchema.InReplyTo, EmailMessageSchema.References]),
+        )
+        if (check.InReplyTo || check.References) {
+          throw new Error(
+            "Exchange did not clear In-Reply-To/References; new-thread forward is not supported on this server",
+          )
+        }
+        sendStarted = true
+        if (input.saveCopy !== false) await draft.SendAndSaveCopy()
+        else await draft.Send()
+      } catch (error) {
+        if (sendStarted) {
+          // No cleanup: the request reached the server but the answer did not come back.
+          throw new Error(
+            `forward failed after Send started (send outcome unknown; draft ${draftId} may remain in Drafts): ` +
+              errorText(error),
+            { cause: error },
+          )
+        }
+        await this.discardDraft(draftId)
+        throw error
+      }
+    } else if (input.saveCopy !== false) {
+      await response.SendAndSaveCopy()
+    } else {
+      await response.Send()
+    }
+
+    return { sent: true, ...(warning ? { warning } : {}) }
+  }
+
+  /**
+   * Cleanup must survive the failure that triggered it: a cancelled tool call leaves an
+   * aborted signal in the current AsyncLocalStorage context, and the router aborts every
+   * EWS request made under it, so `Delete` would never reach the server and the draft would
+   * stay in Drafts. The cleanup therefore runs in a fresh account context without the
+   * caller's signal (the call deadline is kept).
+   */
+  protected cleanupContext(): AccountCredentials {
+    return {
+      accountId: this.config.id,
+      username: this.config.username,
+      password: this.config.password,
+      timeoutMs: this.config.requestTimeoutMs,
+      signal: undefined,
+    }
+  }
+
+  /** Runs cleanup under a fresh account context; split out so tests can see the context. */
+  protected runCleanup<T>(run: () => Promise<T>): Promise<T> {
+    return withAccount(this.cleanupContext(), run)
+  }
+
+  /** Best-effort cleanup for a new-thread draft; never masks the original error. */
+  private async discardDraft(id: string): Promise<void> {
+    if (!id) return
+    try {
+      await this.runCleanup(async () => {
+        const draft = await EmailMessage.Bind(this.service, new ItemId(id), new PropertySet(BasePropertySet.IdOnly))
+        await draft.Delete(DeleteMode.HardDelete)
+      })
+    } catch {
+      // The draft may already be gone (for example, the send reached the server before the error).
+    }
+  }
+
   async saveDraft(input: OutgoingMessage): Promise<{ id: string }> {
     const message = this.buildMessage(await this.resolveThreading(input))
     await message.Save()
@@ -1294,6 +1438,14 @@ export class EwsBackend implements MailBackend {
     }
   }
 
+  /** The raw EWS ItemNotFound does not say which mailbox was searched, so spell it out. */
+  private itemNotFound(id: string): Error {
+    return new Error(
+      `message ${id} not found in account ${this.config.selfAddress}; ` +
+        "check the account/folder (the id must belong to this mailbox)",
+    )
+  }
+
   /**
    * Fills `inReplyTo`/`references` from an EWS item id or normalizes explicitly supplied ids.
    * `replyToId` binds the source message once and also adds `Re:` to a non-reply subject.
@@ -1330,7 +1482,13 @@ export class EwsBackend implements MailBackend {
     }
 
     const id = checkItemId(replyToId)
-    const source = await EmailMessage.Bind(this.service, new ItemId(id), REPLY_PROPERTY_SET)
+    let source: EmailMessage
+    try {
+      source = await EmailMessage.Bind(this.service, new ItemId(id), REPLY_PROPERTY_SET)
+    } catch (error) {
+      if (isItemNotFound(error)) throw this.itemNotFound(id)
+      throw error
+    }
     const parent = messageIdOrUndefined(safe(() => source.InternetMessageId, ""))
     if (!parent) throw new Error(`cannot reply to ${id}: the source message has no InternetMessageId`)
 
