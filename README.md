@@ -383,12 +383,22 @@ default (`bodyPrefixType: "html"` for HTML). The subject defaults to `Fwd: <orig
 the source already starts with `Fwd:`/`FW:`. It requires `mail.send`; a copy is saved in Sent Items by default
 (`saveCopy: false` disables it).
 
-`thread` controls the conversation. `keep` (default) sends the forward directly and lets Exchange preserve the
-source thread; the forward payload itself does not set `In-Reply-To`/`References`, but Exchange may add them.
-`new` saves a forward draft, clears `In-Reply-To`/`References`, verifies that the server cleared both, and only
-then sends. It fails closed: if either header is still present, the draft is deleted and nothing is sent; an error
-after the draft is saved triggers a best-effort hard delete. The `new` path costs extra EWS calls (`Save`, `Update`,
-a verification bind, then send) and temporarily creates a draft.
+`thread` controls the conversation. `keep` (default) sends the forward directly and leaves the thread to Exchange
+(the payload sets no `In-Reply-To`/`References`, but Exchange may add them). `new` saves a forward draft, clears
+`In-Reply-To`/`References`, verifies that the server cleared both, and only then sends. It fails closed: if either
+header is still present, the draft is deleted and nothing is sent.
+
+Draft cleanup is split by phase. An error or cancellation before `Send`/`SendAndSaveCopy` hard-deletes the draft in
+a fresh EWS account context that ignores the cancelled call's signal: under the original (aborted) context the
+cleanup request would be aborted as well and the draft would stay in Drafts. Once the send has started the draft is
+never deleted — the message may already have been delivered and the copy saved, so deleting it could remove the
+sent copy. That error carries the draft id and says `send outcome unknown; draft <id> may remain in Drafts`. The
+`new` path costs extra EWS calls (`Save`, `Update`, a verification bind, then send) and temporarily creates a draft.
+
+Limits of `new`: only `In-Reply-To`/`References` are cleared; `ConversationIndex`, `Thread-Index` and
+`ConversationTopic` stay as Exchange fills them, so Outlook's conversation grouping may still show the forward in
+the source conversation. `bodyPrefixType: "html"` over a text original relies on Exchange's own conversion, which
+is not specified; the prefix itself is inserted as-is (XML-escaped on the SOAP boundary).
 
 If `to`/`cc` contains the connected account, the result carries a non-blocking `warning`
 (`{sent: true, warning: "..."}`); the message is still sent. If the id belongs to another mailbox, the error is

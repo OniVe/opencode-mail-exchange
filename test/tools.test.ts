@@ -394,7 +394,7 @@ describe("registerTools", () => {
     }
   })
 
-  test("forward schema advertises thread keep/new", async () => {
+  test("forward schema advertises thread keep/new and the prefix format", async () => {
     type TestTool = {
       name: string
       input: { properties?: Record<string, { type?: string; enum?: unknown[] }> }
@@ -418,6 +418,8 @@ describe("registerTools", () => {
     const forward = registered.find((entry) => entry.name === "forward")
     expect(forward?.input.properties?.thread?.type).toBe("string")
     expect(forward?.input.properties?.thread?.enum).toEqual(["keep", "new"])
+    expect(forward?.input.properties?.bodyPrefixType?.type).toBe("string")
+    expect(forward?.input.properties?.bodyPrefixType?.enum).toEqual(["text", "html"])
   })
 })
 
@@ -526,6 +528,21 @@ describe("tool error surfacing", () => {
     expect((await forward?.execute({ id: "abc=", to: ["bot@example.com"], saveCopy: "yes" }))?.content).toContain(
       "saveCopy must be a boolean",
     )
+  })
+
+  test("mail_forward surfaces the self-send warning from the backend", async () => {
+    const warning = "recipient BOT@example.com is the connected account (self-send)"
+    const original = backend.forward
+    ;(backend as unknown as { forward: unknown }).forward = async () => ({ sent: true, warning })
+    try {
+      const tools = await capture(new Error("unused"), service)
+      const result = await tools
+        .find((tool) => tool.name === "forward")
+        ?.execute({ id: "abc=", to: ["BOT@example.com"], cc: ["bot@example.com"] })
+      expect(JSON.parse(result?.content ?? "null")).toEqual({ sent: true, warning })
+    } finally {
+      ;(backend as unknown as { forward: unknown }).forward = original
+    }
   })
 
   test("mail_forward with allowSend=false is an ERROR result", async () => {

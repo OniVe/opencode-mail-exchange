@@ -75,6 +75,7 @@ import type {
   SavedAttachment,
   SyncResult,
 } from "./types"
+import { type AccountCredentials, withAccount } from "./xhr-router"
 
 const CONTACT_PROPERTY_SET = new PropertySet(BasePropertySet.FirstClassProperties, [
   ContactSchema.DisplayName,
@@ -959,6 +960,11 @@ export class EwsBackend implements MailBackend {
     if (input.thread !== undefined && input.thread !== "keep" && input.thread !== "new") {
       throw new Error('thread must be "keep" or "new"')
     }
+    // An unknown format must not silently become `text`: the caller asked for markup that
+    // would then be shown literally, with no signal that the request was downgraded.
+    if (input.bodyPrefixType !== undefined && input.bodyPrefixType !== "text" && input.bodyPrefixType !== "html") {
+      throw new Error('bodyPrefixType must be "text" or "html"')
+    }
 
     let source: EmailMessage
     try {
@@ -999,6 +1005,10 @@ export class EwsBackend implements MailBackend {
 
     if (input.thread === "new") {
       let draftId = ""
+      // Set right before `Send`/`SendAndSaveCopy`: from that point the message may have been
+      // delivered (and the copy saved), so a failed call has an unknown outcome. Hard-deleting
+      // the draft then could delete the item Exchange actually sent or its saved copy.
+      let sendStarted = false
       try {
         const draft = await response.Save()
         draftId = draft.Id?.UniqueId ?? ""
@@ -1018,9 +1028,18 @@ export class EwsBackend implements MailBackend {
             "Exchange did not clear In-Reply-To/References; new-thread forward is not supported on this server",
           )
         }
+        sendStarted = true
         if (input.saveCopy !== false) await draft.SendAndSaveCopy()
         else await draft.Send()
       } catch (error) {
+        if (sendStarted) {
+          // No cleanup: the request reached the server but the answer did not come back.
+          throw new Error(
+            `forward failed after Send started (send outcome unknown; draft ${draftId} may remain in Drafts): ` +
+              errorText(error),
+            { cause: error },
+          )
+        }
         await this.discardDraft(draftId)
         throw error
       }
@@ -1033,12 +1052,36 @@ export class EwsBackend implements MailBackend {
     return { sent: true, ...(warning ? { warning } : {}) }
   }
 
+  /**
+   * Cleanup must survive the failure that triggered it: a cancelled tool call leaves an
+   * aborted signal in the current AsyncLocalStorage context, and the router aborts every
+   * EWS request made under it, so `Delete` would never reach the server and the draft would
+   * stay in Drafts. The cleanup therefore runs in a fresh account context without the
+   * caller's signal (the call deadline is kept).
+   */
+  protected cleanupContext(): AccountCredentials {
+    return {
+      accountId: this.config.id,
+      username: this.config.username,
+      password: this.config.password,
+      timeoutMs: this.config.requestTimeoutMs,
+      signal: undefined,
+    }
+  }
+
+  /** Runs cleanup under a fresh account context; split out so tests can see the context. */
+  protected runCleanup<T>(run: () => Promise<T>): Promise<T> {
+    return withAccount(this.cleanupContext(), run)
+  }
+
   /** Best-effort cleanup for a new-thread draft; never masks the original error. */
   private async discardDraft(id: string): Promise<void> {
     if (!id) return
     try {
-      const draft = await EmailMessage.Bind(this.service, new ItemId(id), new PropertySet(BasePropertySet.IdOnly))
-      await draft.Delete(DeleteMode.HardDelete)
+      await this.runCleanup(async () => {
+        const draft = await EmailMessage.Bind(this.service, new ItemId(id), new PropertySet(BasePropertySet.IdOnly))
+        await draft.Delete(DeleteMode.HardDelete)
+      })
     } catch {
       // The draft may already be gone (for example, the send reached the server before the error).
     }

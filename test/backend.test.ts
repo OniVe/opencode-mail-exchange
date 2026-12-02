@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  BodyType,
   ConflictResolutionMode,
   DeleteMode,
   EmailMessage,
@@ -14,11 +15,13 @@ import {
   ServiceResult,
   WellKnownFolderName,
 } from "ews-javascript-api"
+import { SaxesParser } from "saxes"
 import { EwsBackend, escapeXml, parseRecipient } from "../src/backend"
 import type { MailConfig } from "../src/config"
 import { createEwsService, toSummary } from "../src/ews"
 import { openStore } from "../src/store"
 import type { MessageSummary } from "../src/types"
+import { type AccountCredentials, withAccount } from "../src/xhr-router"
 
 const config = (): MailConfig => ({
   id: "default",
@@ -1001,11 +1004,31 @@ describe("forward", () => {
     return { backend, service, captured: () => captured }
   }
 
+  /** Records the account context the draft cleanup binds/deletes under. */
+  class CleanupProbeBackend extends EwsBackend {
+    readonly contexts: AccountCredentials[] = []
+
+    override cleanupContext(): AccountCredentials {
+      const context = super.cleanupContext()
+      this.contexts.push(context)
+      return context
+    }
+  }
+
   const makeDraftForwarder = (
     cfg: MailConfig,
-    options: { updateError?: Error; keepHeadersAfterUpdate?: boolean } = {},
+    options: {
+      updateError?: Error
+      keepHeadersAfterUpdate?: boolean
+      sendError?: Error
+      saveError?: Error
+      emptyDraftId?: boolean
+      probeCleanup?: boolean
+    } = {},
   ) => {
-    const backend = new EwsBackend(cfg, openStore(cfg))
+    const backend = options.probeCleanup
+      ? new CleanupProbeBackend(cfg, openStore(cfg))
+      : new EwsBackend(cfg, openStore(cfg))
     const service = createEwsService(cfg)
     const state = {
       saves: 0,
@@ -1033,10 +1056,12 @@ describe("forward", () => {
       SendAndSaveCopy: async () => {
         state.sentWith = "sendAndSaveCopy"
         state.sentHeaders = { inReplyTo: draft.InReplyTo, references: draft.References }
+        if (options.sendError) throw options.sendError
       },
       Send: async () => {
         state.sentWith = "send"
         state.sentHeaders = { inReplyTo: draft.InReplyTo, references: draft.References }
+        if (options.sendError) throw options.sendError
       },
       Delete: async (mode: unknown) => {
         state.deletes++
@@ -1050,7 +1075,8 @@ describe("forward", () => {
       CcRecipients: { Add: () => {} },
       Save: async () => {
         state.saves++
-        return draft
+        if (options.saveError) throw options.saveError
+        return options.emptyDraftId ? { ...draft, Id: { UniqueId: "" } } : draft
       },
       SendAndSaveCopy: async () => {
         state.sentWith = "sendAndSaveCopy"
@@ -1066,6 +1092,19 @@ describe("forward", () => {
     }
     ;(backend as unknown as { service: unknown }).service = service
     return { backend, state }
+  }
+
+  /** Serialized SOAP payload of the forward item: the only view of what EWS will receive. */
+  const forwardXml = (service: ReturnType<typeof createEwsService>, message: EmailMessage): string => {
+    const writer = new EwsServiceXmlWriter(service)
+    ;(message as unknown as { WriteToXml: (target: EwsServiceXmlWriter) => void }).WriteToXml(writer)
+    return writer.GetXML(true)
+  }
+
+  const expectWellFormed = (xml: string): void => {
+    // A malformed request is rejected by Exchange with an opaque SOAP fault.
+    const parser = new SaxesParser()
+    parser.write(xml).close()
   }
 
   test("sends a server-side forward with the prefix and recipients; the forward payload sets no reply headers", async () => {
@@ -1116,6 +1155,72 @@ describe("forward", () => {
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("bodyPrefixType: html keeps the markup and escapes it for SOAP", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    await backend.forward({
+      id: "abc=",
+      to: ["alice@example.com"],
+      bodyPrefix: '<b>x</b> & "q"',
+      bodyPrefixType: "html",
+    })
+    const sent = captured()
+    if (!sent) throw new Error("forward did not reach EWS")
+    const prefix = (sent.responseObject as unknown as { BodyPrefix: { BodyType: BodyType; Text: string } }).BodyPrefix
+    expect(prefix.BodyType).toBe(BodyType.HTML)
+    expect(prefix.Text).toBe(escapeXml('<b>x</b> & "q"'))
+
+    const xml = forwardXml(service, sent.responseObject)
+    expect(xml).toContain(
+      '<t:NewBodyContent BodyType="HTML">&lt;b&gt;x&lt;/b&gt; &amp; &quot;q&quot;</t:NewBodyContent>',
+    )
+    // Raw markup in the payload would break the request and store an empty body.
+    expect(xml).not.toContain("<b>x</b>")
+    expectWellFormed(xml)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("escapes an explicit forward subject", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    await backend.forward({ id: "abc=", to: ["alice@example.com"], subject: 'Fwd: a<b & "c"' })
+    const sent = captured()
+    if (!sent) throw new Error("forward did not reach EWS")
+    expect(sent.responseObject.Subject).toBe(escapeXml('Fwd: a<b & "c"'))
+
+    const xml = forwardXml(service, sent.responseObject)
+    expect(xml).toContain(`<t:Subject>${escapeXml('Fwd: a<b & "c"')}</t:Subject>`)
+    expect(xml).not.toContain("a<b")
+    expectWellFormed(xml)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("does not double the Fwd: prefix for an already forwarded subject", async () => {
+    for (const [source, expected] of [
+      ["Fwd: Hello", "Fwd: Hello"],
+      ["FW: Hello", "FW: Hello"],
+      ["Hello", "Fwd: Hello"],
+    ] as const) {
+      const cfg = config()
+      const { backend, service, captured } = makeForwarder(cfg)
+      ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service, "abc=", source)
+
+      await backend.forward({ id: "abc=", to: ["alice@example.com"] })
+      expect(captured()?.responseObject.Subject).toBe(expected)
+
+      backend.close()
+      rmSync(cfg.dataDir, { recursive: true, force: true })
+    }
   })
 
   test("thread: new saves a draft, clears and verifies headers, then sends", async () => {
@@ -1179,6 +1284,95 @@ describe("forward", () => {
     rmSync(cfg.dataDir, { recursive: true, force: true })
   })
 
+  test("thread: new never deletes the draft once the send has started", async () => {
+    const cfg = config()
+    const failure = new Error("timeout of 30000ms exceeded")
+    const { backend, state } = makeDraftForwarder(cfg, { sendError: failure })
+
+    const error = (await backend
+      .forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })
+      .catch((caught: unknown) => caught)) as Error
+    expect(state.sentWith).toBe("sendAndSaveCopy")
+    expect(state.deletes).toBe(0)
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toContain("send outcome unknown")
+    expect(error.message).toContain("draft=")
+    expect(error.message).toContain("may remain in Drafts")
+    expect((error as Error & { cause?: unknown }).cause).toBe(failure)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new does not send and does not delete when the draft cannot be saved", async () => {
+    const cfg = config()
+    const failure = new Error("save failed")
+    const { backend, state } = makeDraftForwarder(cfg, { saveError: failure })
+
+    await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })).rejects.toThrow(
+      "save failed",
+    )
+    expect(state.saves).toBe(1)
+    expect(state.sentWith).toBeUndefined()
+    expect(state.deletes).toBe(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new fails before sending when Exchange returns no draft id", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg, { emptyDraftId: true })
+
+    await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })).rejects.toThrow(
+      /did not return an id/,
+    )
+    expect(state.sentWith).toBeUndefined()
+    expect(state.deletes).toBe(0)
+    expect(state.bindIds).toEqual(["abc="])
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("thread: new cleanup runs in a signal-free account context even after cancellation", async () => {
+    const cfg = config()
+    const failure = new Error("update failed")
+    const { backend, state } = makeDraftForwarder(cfg, { updateError: failure, probeCleanup: true })
+    const probe = backend as CleanupProbeBackend
+
+    // The cancelled tool call leaves an aborted signal in the current ALS context; every EWS
+    // request under it is aborted, which is exactly why cleanup needs its own context.
+    const controller = new AbortController()
+    controller.abort()
+    const outer: AccountCredentials = {
+      accountId: cfg.id,
+      username: cfg.username,
+      password: cfg.password,
+      timeoutMs: cfg.requestTimeoutMs,
+      signal: controller.signal,
+    }
+    await withAccount(outer, async () => {
+      await expect(backend.forward({ id: "abc=", to: ["alice@example.com"], thread: "new" })).rejects.toThrow(
+        "update failed",
+      )
+    })
+
+    expect(probe.contexts).toHaveLength(1)
+    const context = probe.contexts[0]
+    if (!context) throw new Error("cleanup context was not built")
+    expect(context.signal).toBeUndefined()
+    expect(context.accountId).toBe(cfg.id)
+    expect(context.username).toBe(cfg.username)
+    expect(context.timeoutMs).toBe(cfg.requestTimeoutMs)
+    // The cleanup really ran: the draft was hard-deleted despite the aborted request context.
+    expect(state.deletes).toBe(1)
+    expect(state.deleteMode).toBe(DeleteMode.HardDelete)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
   test("thread: keep and the default do not save a draft", async () => {
     const cfg = config()
     const { backend, state } = makeDraftForwarder(cfg)
@@ -1202,6 +1396,31 @@ describe("forward", () => {
       /thread must be "keep" or "new"/,
     )
     expect(state.bindIds).toEqual([])
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects an unknown bodyPrefixType instead of silently using text", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    await expect(
+      backend.forward({ id: "abc=", to: ["alice@example.com"], bodyPrefixType: "markdown" as never }),
+    ).rejects.toThrow(/bodyPrefixType must be "text" or "html"/)
+    expect(state.bindIds).toEqual([])
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects an empty recipient list before binding the source", async () => {
+    const cfg = config()
+    const { backend, state } = makeDraftForwarder(cfg)
+
+    await expect(backend.forward({ id: "abc=", to: [] })).rejects.toThrow("At least one recipient is required")
+    expect(state.bindIds).toEqual([])
+    expect(state.saves).toBe(0)
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })
@@ -1235,6 +1454,12 @@ describe("forward", () => {
     expect(result.sent).toBe(true)
     expect(result.warning).toMatch(/self-send/)
     expect(captured()?.responseObject).toBeDefined()
+
+    // Address case and the to/cc split do not matter: it is the same mailbox.
+    const mixed = await backend.forward({ id: "abc=", to: ["BOT@example.com"], cc: ["bot@example.com"] })
+    expect(mixed.sent).toBe(true)
+    expect(mixed.warning).toMatch(/self-send/)
+    expect(mixed.warning).toContain("BOT@example.com")
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })
