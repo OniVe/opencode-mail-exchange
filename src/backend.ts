@@ -1076,9 +1076,10 @@ export class EwsBackend implements MailBackend {
     response.Subject = escapeXml(subject)
     for (const recipient of input.to) response.ToRecipients.Add(toEmailAddress(recipient))
     for (const recipient of input.cc ?? []) response.CcRecipients.Add(toEmailAddress(recipient))
+    for (const recipient of input.bcc ?? []) response.BccRecipients.Add(toEmailAddress(recipient))
 
     const self = this.config.selfAddress.toLowerCase()
-    const selfRecipient = [...input.to, ...(input.cc ?? [])]
+    const selfRecipient = [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])]
       .map(parseRecipient)
       .find((recipient) => recipient.address.toLowerCase() === self)
     const warning = selfRecipient
@@ -1618,6 +1619,7 @@ export class EwsBackend implements MailBackend {
     if (references.length > 0) message.References = escapeXml(references.join(" "))
     for (const recipient of input.to) message.ToRecipients.Add(toEmailAddress(recipient))
     for (const recipient of input.cc ?? []) message.CcRecipients.Add(toEmailAddress(recipient))
+    for (const recipient of input.bcc ?? []) message.BccRecipients.Add(toEmailAddress(recipient))
     const attachments = input.attachments ?? []
     if (attachments.length > MAX_ATTACHMENTS) {
       throw new Error(`Too many attachments: ${attachments.length} (max ${MAX_ATTACHMENTS} per message)`)

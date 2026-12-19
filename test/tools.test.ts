@@ -399,6 +399,10 @@ describe("registerTools", () => {
       expect(tool?.input.properties?.references?.type).toBe("array")
       expect(tool?.input.properties?.references?.maxItems).toBe(100)
 
+      const bcc = tool?.input.properties?.bcc
+      expect(bcc?.type).toBe("array")
+      expect(bcc?.items?.type).toBe("string")
+
       const attachmentPaths = tool?.input.properties?.attachmentPaths
       expect(attachmentPaths?.type).toBe("array")
       expect(attachmentPaths?.items?.type).toBe("string")
@@ -409,7 +413,7 @@ describe("registerTools", () => {
   test("forward schema advertises thread keep/new and the prefix format", async () => {
     type TestTool = {
       name: string
-      input: { properties?: Record<string, { type?: string; enum?: unknown[] }> }
+      input: { properties?: Record<string, { type?: string; enum?: unknown[]; items?: { type?: string } }> }
     }
     const registered: TestTool[] = []
     const ctx = {
@@ -432,6 +436,8 @@ describe("registerTools", () => {
     expect(forward?.input.properties?.thread?.enum).toEqual(["keep", "new"])
     expect(forward?.input.properties?.bodyPrefixType?.type).toBe("string")
     expect(forward?.input.properties?.bodyPrefixType?.enum).toEqual(["text", "html"])
+    expect(forward?.input.properties?.bcc?.type).toBe("array")
+    expect(forward?.input.properties?.bcc?.items?.type).toBe("string")
   })
 })
 
@@ -541,6 +547,32 @@ describe("tool error surfacing", () => {
       attachmentPaths: ["C:/data/three.html"],
     })
     expect(lastDraft?.attachmentPaths).toEqual(["C:/data/three.html"])
+  })
+
+  test("mail_send, mail_draft and mail_forward pass bcc to the backend", async () => {
+    const tools = await capture(new Error("unused"), service)
+    const send = tools.find((tool) => tool.name === "send")
+    const draft = tools.find((tool) => tool.name === "draft")
+    const forward = tools.find((tool) => tool.name === "forward")
+
+    await send?.execute({
+      to: ["bot@example.com"],
+      bcc: ["hidden@example.com"],
+      subject: "s",
+      body: "b",
+    })
+    expect(lastSend?.bcc).toEqual(["hidden@example.com"])
+
+    await draft?.execute({
+      to: ["bot@example.com"],
+      bcc: ["hidden@example.com"],
+      subject: "s",
+      body: "b",
+    })
+    expect(lastDraft?.bcc).toEqual(["hidden@example.com"])
+
+    await forward?.execute({ id: "abc=", to: ["bot@example.com"], bcc: ["hidden@example.com"] })
+    expect(lastForward?.bcc).toEqual(["hidden@example.com"])
   })
 
   test("mail_forward returns {sent: true} and passes saveCopy", async () => {

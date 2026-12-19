@@ -128,6 +128,7 @@ export interface AttachmentText {
 export interface OutgoingMessage {
   to: string[]
   cc?: string[]
+  bcc?: string[]
   subject: string
   body: string
   bodyType?: "html" | "text"
@@ -150,6 +151,7 @@ export interface ForwardMessage {
   id: string
   to: string[]
   cc?: string[]
+  bcc?: string[]
   /** По умолчанию `Fwd: <исходная тема>`. */
   subject?: string
   /**

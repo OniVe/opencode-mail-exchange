@@ -81,6 +81,7 @@ const outgoingSchema = {
     account: accountField,
     to: { type: "array", items: { type: "string" }, minItems: 1, description: "Recipient addresses" },
     cc: { type: "array", items: { type: "string" }, description: "CC addresses" },
+    bcc: { type: "array", items: { type: "string" }, description: "BCC addresses (hidden from other recipients)" },
     subject: { type: "string", maxLength: 512 },
     body: { type: "string", maxLength: 1_000_000 },
     bodyType: { type: "string", enum: ["text", "html"], description: "Body format, default text" },
@@ -126,6 +127,7 @@ const forwardSchema = {
     },
     to: { type: "array", items: { type: "string" }, minItems: 1, description: "Recipient addresses" },
     cc: { type: "array", items: { type: "string" }, description: "CC addresses" },
+    bcc: { type: "array", items: { type: "string" }, description: "BCC addresses (hidden from other recipients)" },
     subject: {
       type: "string",
       maxLength: 512,

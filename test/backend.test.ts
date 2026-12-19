@@ -1182,6 +1182,82 @@ describe("threading headers", () => {
   })
 })
 
+describe("BCC recipients", () => {
+  const makeSender = (cfg: MailConfig) => {
+    const backend = new EwsBackend(cfg, openStore(cfg))
+    const service = createEwsService(cfg)
+    const sent: EmailMessage[] = []
+    ;(service as unknown as { CreateItem: unknown }).CreateItem = async (...args: unknown[]) => {
+      sent.push(args[0] as EmailMessage)
+      return args[0]
+    }
+    ;(backend as unknown as { service: unknown }).service = service
+    return { backend, sent, service }
+  }
+
+  const recipients = (collection: { GetEnumerator: () => Array<{ Address?: string }> }): string[] =>
+    collection.GetEnumerator().map((entry) => entry.Address ?? "")
+
+  const xmlOf = (service: ReturnType<typeof createEwsService>, message: EmailMessage): string => {
+    const writer = new EwsServiceXmlWriter(service)
+    ;(message as unknown as { WriteToXml: (target: EwsServiceXmlWriter) => void }).WriteToXml(writer)
+    return writer.GetXML(true)
+  }
+
+  test("send and saveDraft put bcc in BccRecipients without changing To/Cc", async () => {
+    const cfg = config()
+    const { backend, sent, service } = makeSender(cfg)
+
+    await backend.send({
+      to: ["alice@example.com"],
+      cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"],
+      subject: "s",
+      body: "b",
+    })
+    await backend.saveDraft({
+      to: ["alice@example.com"],
+      cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"],
+      subject: "s",
+      body: "b",
+    })
+
+    expect(sent).toHaveLength(2)
+    for (const message of sent) {
+      expect(recipients(message.BccRecipients)).toEqual(["bcc@example.com"])
+      expect(recipients(message.ToRecipients)).toEqual(["alice@example.com"])
+      expect(recipients(message.CcRecipients)).toEqual(["cc@example.com"])
+      expect(recipients(message.ToRecipients)).not.toContain("bcc@example.com")
+      expect(recipients(message.CcRecipients)).not.toContain("bcc@example.com")
+    }
+
+    const xml = xmlOf(service, sent[0] as EmailMessage)
+    expect(xml).toContain("<t:BccRecipients>")
+    expect(xml).toContain("bcc@example.com")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects bcc header injection for send and saveDraft before EWS", async () => {
+    const cfg = config()
+    const { backend, sent } = makeSender(cfg)
+    const injected = "evil@example.com\r\nTo: x@example.com"
+
+    await expect(
+      backend.send({ to: ["alice@example.com"], bcc: [injected], subject: "s", body: "b" }),
+    ).rejects.toThrow()
+    await expect(
+      backend.saveDraft({ to: ["alice@example.com"], bcc: [injected], subject: "s", body: "b" }),
+    ).rejects.toThrow()
+    expect(sent).toHaveLength(0)
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+})
+
 describe("forward", () => {
   const boundSource = (service: ReturnType<typeof createEwsService>, id = "abc=", subject = "Hello") => {
     const source = new EmailMessage(service)
@@ -1281,6 +1357,7 @@ describe("forward", () => {
       Subject: "",
       ToRecipients: { Add: () => {} },
       CcRecipients: { Add: () => {} },
+      BccRecipients: { Add: () => {} },
       Save: async () => {
         state.saves++
         if (options.saveError) throw options.saveError
@@ -1324,6 +1401,7 @@ describe("forward", () => {
       id: "abc=",
       to: ["alice@example.com"],
       cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"],
       bodyPrefix: "See below",
       saveCopy: true,
     })
@@ -1343,6 +1421,8 @@ describe("forward", () => {
     expect(xml).toContain("alice@example.com")
     expect(xml).toContain("<t:CcRecipients>")
     expect(xml).toContain("cc@example.com")
+    expect(xml).toContain("<t:BccRecipients>")
+    expect(xml).toContain("bcc@example.com")
     // Exchange may add In-Reply-To/References to the delivered message to keep the source thread,
     // but the client-built ForwardItem payload must not carry them.
     expect(xml).not.toContain("InReplyTo")
@@ -1663,11 +1743,34 @@ describe("forward", () => {
     expect(result.warning).toMatch(/self-send/)
     expect(captured()?.responseObject).toBeDefined()
 
-    // Address case and the to/cc split do not matter: it is the same mailbox.
+    // Address case and the to/cc/bcc split do not matter: it is the same mailbox.
     const mixed = await backend.forward({ id: "abc=", to: ["BOT@example.com"], cc: ["bot@example.com"] })
     expect(mixed.sent).toBe(true)
     expect(mixed.warning).toMatch(/self-send/)
     expect(mixed.warning).toContain("BOT@example.com")
+
+    const hidden = await backend.forward({ id: "abc=", to: ["alice@example.com"], bcc: ["bot@example.com"] })
+    expect(hidden.sent).toBe(true)
+    expect(hidden.warning).toMatch(/self-send/)
+    expect(hidden.warning).toContain("bot@example.com")
+
+    backend.close()
+    rmSync(cfg.dataDir, { recursive: true, force: true })
+  })
+
+  test("rejects a bcc header injection without sending", async () => {
+    const cfg = config()
+    const { backend, service, captured } = makeForwarder(cfg)
+    ;(service as unknown as { BindToItem: unknown }).BindToItem = async () => boundSource(service)
+
+    await expect(
+      backend.forward({
+        id: "abc=",
+        to: ["alice@example.com"],
+        bcc: ["evil@example.com\r\nTo: x@example.com"],
+      }),
+    ).rejects.toThrow()
+    expect(captured()).toBeUndefined()
 
     backend.close()
     rmSync(cfg.dataDir, { recursive: true, force: true })

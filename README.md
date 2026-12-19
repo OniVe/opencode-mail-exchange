@@ -86,7 +86,7 @@ Reads and sends mail, lists calendar events and contacts from an on-prem Exchang
 NTLM. Runs inside OpenCode V2 as a native TypeScript plugin: Bun executes `src/index.ts` directly, no build step.
 
 Verified on Exchange 2016 (build 15.1.2507.6), NTLMv2, internal CA. Bun 1.4.2, `@opencode/plugin` 2.0.26.
-Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 304 tests.
+Attachment extraction is pure JS (no native modules); CI runs on Linux, Windows and macOS. 329 tests.
 
 ### Features
 
@@ -257,9 +257,9 @@ Top-level options are inherited by `accounts[]`; per-account values win, except 
 | `mail_delete` | delete by ids; soft (move to Deleted Items; the old id becomes invalid) or `hard: true` (permanent) |
 | `mail_empty_deleted` | permanently delete top-level items in Deleted Items (subfolders remain); requires `confirm: true` |
 | `mail_sync` | incremental `SyncFolderItems`; `{synced, complete}` |
-| `mail_draft` | create a draft; `attachmentPaths` attaches local files; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
-| `mail_send` | send; `attachmentPaths` attaches local files; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
-| `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `thread: "keep"` (default) preserves the source conversation and `"new"` clears `In-Reply-To`/`References` before sending, `{sent: true}` plus `warning` on self-send |
+| `mail_draft` | create a draft; `bcc` adds hidden recipients; `attachmentPaths` attaches local files; `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_send` | send; `bcc` adds hidden recipients; `attachmentPaths` attaches local files; a copy is kept in Sent Items by default (`SendAndSaveCopy`), `saveCopy: false` disables it; `{sent: true}` (EWS returns no id); `replyToId` or explicit `inReplyTo`/`references` keep the thread |
+| `mail_forward` | forward a message server-side: original body and attachments are preserved (`ReferenceItemId`), `bcc` adds hidden recipients, `bodyPrefix` is prepended, subject defaults to `Fwd: <original>`, `saveCopy` default true, `thread: "keep"` (default) preserves the source conversation and `"new"` clears `In-Reply-To`/`References` before sending, `{sent: true}` plus `warning` on self-send |
 | `mail_calendar` | events in a range |
 | `mail_contacts` | contacts; `query` scans up to 500 contacts page by page |
 
@@ -392,7 +392,7 @@ because the index does not store threading headers.
 
 `mail_forward` is a server-side EWS forward: the original body and all attachments stay on the server and are
 copied through `ReferenceItemId`, with no download and no base64 re-encoding. Pass the source `id` (from
-`mail_list`/`mail_get`) plus `to`/`cc`; `bodyPrefix` is inserted above the quoted original in `text` format by
+`mail_list`/`mail_get`) plus `to`/`cc`/`bcc` (`bcc` is hidden from other recipients); `bodyPrefix` is inserted above the quoted original in `text` format by
 default (`bodyPrefixType: "html"` for HTML). The subject defaults to `Fwd: <original>` and is not duplicated when
 the source already starts with `Fwd:`/`FW:`. It requires `mail.send`; a copy is saved in Sent Items by default
 (`saveCopy: false` disables it).
@@ -414,7 +414,7 @@ Limits of `new`: only `In-Reply-To`/`References` are cleared; `ConversationIndex
 the source conversation. `bodyPrefixType: "html"` over a text original relies on Exchange's own conversion, which
 is not specified; the prefix itself is inserted as-is (XML-escaped on the SOAP boundary).
 
-If `to`/`cc` contains the connected account, the result carries a non-blocking `warning`
+If `to`/`cc`/`bcc` contains the connected account, the result carries a non-blocking `warning`
 (`{sent: true, warning: "..."}`); the message is still sent. If the id belongs to another mailbox, the error is
 `message <id> not found in account <address>` instead of a bare EWS ItemNotFound. The same account-aware error is
 used when `replyToId` cannot bind its source.
